@@ -94,7 +94,11 @@ pub enum UiEvent {
     AuthChanged {
         provider: String,
     },
-    /// The provider's session was found dead; the host reconnects on the next command.
+    /// The provider's session was replaced after a command found it dead: whatever it had loaded
+    /// is gone, though a session is open again. Sent only for a command on a track that was
+    /// loaded (a resume, a seek), never for a new load or a warm-up, which replace everything
+    /// anyway. The player keeps the track shown at its position, loads it again at once when
+    /// the user was playing (or had just pressed Play) and says nothing unless that load fails.
     SessionLost,
     Error {
         message: String,

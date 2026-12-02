@@ -1355,3 +1355,224 @@ async fn positions_pass_through_with_no_output_open() {
     });
     wait_for(&r.h, "the position", |s| s.position_ms == 1_234).await;
 }
+
+// D15: a provider session replaced under a loaded track is recovered from quietly.
+
+fn loads(p: &FakeProvider) -> Vec<String> {
+    p.calls()
+        .into_iter()
+        .filter(|c| c.starts_with("load "))
+        .collect()
+}
+
+fn errors(h: &PlayerHandle) -> Vec<PlayerNotice> {
+    h.drain_notices()
+        .into_iter()
+        .filter(|n| matches!(n, PlayerNotice::Error(_)))
+        .collect()
+}
+
+/// A track that plays at `position_ms` as the provider reports it.
+async fn playing_at(r: &Rig, uri: &str, position_ms: u32) {
+    play_item(r, &[uri], 0).await;
+    r.a.emit(UiEvent::Playing {
+        uri: uri.into(),
+        position_ms,
+    });
+    wait_for(&r.h, "the reported position", |s| {
+        s.position_ms >= position_ms
+    })
+    .await;
+}
+
+async fn paused_at(r: &Rig, uri: &str, position_ms: u32) {
+    playing_at(r, uri, 0).await;
+    r.a.emit(UiEvent::Paused {
+        uri: uri.into(),
+        position_ms,
+    });
+    wait_for(&r.h, "paused", |s| {
+        s.play_state == PlayState::Paused && s.position_ms == position_ms
+    })
+    .await;
+}
+
+/// Gives a wrong reaction the time to show.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(80)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_lost_while_playing_reloads_the_track_at_its_position_with_no_notice() {
+    let r = rig();
+    playing_at(&r, "fakea:track:1", 30_000).await;
+    r.h.drain_notices();
+    r.a.emit(UiEvent::SessionLost);
+    wait_calls(&r.a, "the reload", |c| {
+        c.iter().filter(|l| l.starts_with("load ")).count() == 2
+    })
+    .await;
+    wait_for(&r.h, "playing again", |s| {
+        s.play_state == PlayState::Playing
+    })
+    .await;
+    let reload = loads(&r.a).pop().unwrap();
+    let pos: u32 = reload
+        .strip_prefix("load fakea:track:1 true ")
+        .expect("the same track, playing")
+        .parse()
+        .unwrap();
+    assert!((30_000..40_000).contains(&pos), "{reload}");
+    settle().await;
+    assert_eq!(loads(&r.a).len(), 2, "one reload");
+    assert!(errors(&r.h).is_empty(), "no notice");
+    assert_eq!(current_uri(&r.h.state()), Some("fakea:track:1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_lost_while_paused_loads_nothing_and_the_next_play_loads_at_the_position() {
+    let r = rig();
+    paused_at(&r, "fakea:track:1", 45_000).await;
+    r.h.drain_notices();
+    r.a.emit(UiEvent::SessionLost);
+    settle().await;
+    assert_eq!(loads(&r.a).len(), 1, "nothing loaded yet");
+    assert!(errors(&r.h).is_empty());
+    let s = r.h.state();
+    assert_eq!((s.play_state, s.position_ms), (PlayState::Paused, 45_000));
+    assert_eq!(
+        current_uri(&s),
+        Some("fakea:track:1"),
+        "the track stays shown"
+    );
+    r.h.dispatch(PlayerAction::Play);
+    wait_calls(&r.a, "the load at the position", |c| {
+        c.iter().any(|l| l == "load fakea:track:1 true 45000")
+    })
+    .await;
+    wait_for(&r.h, "playing", |s| s.play_state == PlayState::Playing).await;
+    assert!(errors(&r.h).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_play_pressed_while_paused_is_recovered_whichever_comes_first_the_loss_or_the_done() {
+    // The host emits the loss inside `play`, and the transport reports the op's `Done` after
+    // it: the two reach the player in either order. Either way the press is not lost and the
+    // track loads once.
+    for round in 0..20 {
+        let r = rig();
+        paused_at(&r, "fakea:track:1", 12_000).await;
+        r.h.drain_notices();
+        r.h.dispatch(PlayerAction::Play);
+        if round % 2 == 1 {
+            // Let the op's `Done` come first on every other round.
+            wait_calls(&r.a, "the play", |c| c.iter().any(|l| l == "play")).await;
+        }
+        r.a.emit(UiEvent::SessionLost);
+        wait_calls(&r.a, "the reload", |c| {
+            c.iter().filter(|l| l.starts_with("load ")).count() >= 2
+        })
+        .await;
+        wait_for(&r.h, "playing", |s| s.play_state == PlayState::Playing).await;
+        settle().await;
+        assert_eq!(loads(&r.a).len(), 2, "round {round}: exactly one reload");
+        // At the paused position, or a few ms on when the op's `Done` showed it playing first.
+        let reload = loads(&r.a)[1].clone();
+        let pos: u32 = reload
+            .strip_prefix("load fakea:track:1 true ")
+            .unwrap_or_else(|| panic!("round {round}: {reload}"))
+            .parse()
+            .unwrap();
+        assert!((12_000..17_000).contains(&pos), "round {round}: {reload}");
+        assert!(errors(&r.h).is_empty(), "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_in_flight_when_the_session_is_lost_reloads_at_the_seek_target() {
+    // Playing: reloaded at the target.
+    let r = rig();
+    playing_at(&r, "fakea:track:1", 1_000).await;
+    r.h.dispatch(PlayerAction::Seek {
+        position_ms: 90_000,
+    });
+    // The seek has reached the provider; its `Done` may or may not have reached the player.
+    wait_calls(&r.a, "the seek", |c| c.iter().any(|l| l == "seek 90000")).await;
+    r.a.emit(UiEvent::SessionLost);
+    wait_calls(&r.a, "the reload", |c| {
+        c.iter().any(|l| l == "load fakea:track:1 true 90000")
+    })
+    .await;
+    // Paused: nothing loads, the next Play does, at the target.
+    let r = rig();
+    paused_at(&r, "fakea:track:1", 2_000).await;
+    r.h.dispatch(PlayerAction::Seek {
+        position_ms: 70_000,
+    });
+    // The seek has reached the provider; its `Done` may or may not have reached the player.
+    wait_calls(&r.a, "the seek", |c| c.iter().any(|l| l == "seek 70000")).await;
+    r.a.emit(UiEvent::SessionLost);
+    settle().await;
+    assert_eq!(loads(&r.a).len(), 1);
+    assert_eq!(r.h.state().position_ms, 70_000);
+    r.h.dispatch(PlayerAction::Play);
+    wait_calls(&r.a, "the load at the target", |c| {
+        c.iter().any(|l| l == "load fakea:track:1 true 70000")
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_sessions_lost_in_a_row_start_one_load() {
+    let r = rig();
+    playing_at(&r, "fakea:track:1", 5_000).await;
+    r.a.set_load_delay(Some(Duration::from_millis(100)));
+    r.a.emit(UiEvent::SessionLost);
+    r.a.emit(UiEvent::SessionLost);
+    settle().await;
+    wait_for(&r.h, "playing again", |s| {
+        s.play_state == PlayState::Playing
+    })
+    .await;
+    assert_eq!(loads(&r.a).len(), 2, "{:?}", r.a.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_lost_with_nothing_current_stops_with_no_notice() {
+    let r = rig();
+    r.a.emit(UiEvent::SessionLost);
+    settle().await;
+    let s = r.h.state();
+    assert_eq!(s.play_state, PlayState::Stopped);
+    assert!(s.current.is_none());
+    assert!(errors(&r.h).is_empty());
+    assert!(r.a.calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_recovery_load_shows_the_one_session_lost_notice() {
+    let r = rig();
+    playing_at(&r, "fakea:track:1", 20_000).await;
+    r.h.drain_notices();
+    r.a.fail_load("fakea:track:1", true);
+    r.a.emit(UiEvent::SessionLost);
+    let n = wait_notice(&r.h, |n| matches!(n, PlayerNotice::Error(_))).await;
+    assert_eq!(n, PlayerNotice::Error(texts::SESSION_LOST));
+    settle().await;
+    assert!(errors(&r.h).is_empty(), "exactly one notice");
+    let s = r.h.state();
+    assert_eq!(current_uri(&s), Some("fakea:track:1"));
+    assert_eq!(
+        s.play_state,
+        PlayState::Paused,
+        "what is shown is not playing"
+    );
+    // An ordinary failed load keeps its own text.
+    r.a.fail_load("fakea:track:2", true);
+    r.h.dispatch(PlayerAction::PlayItem {
+        context: tracks(&["fakea:track:2"]),
+        index: 0,
+    });
+    let n = wait_notice(&r.h, |n| matches!(n, PlayerNotice::Error(_))).await;
+    assert_eq!(n, PlayerNotice::Error(texts::LOAD_FAILED));
+}
