@@ -353,6 +353,11 @@ impl QueuePane {
         }
     }
 
+    /// Whether the row menu is open (it holds the idle view off like any right-click menu).
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// The row menu, while one is open: the row's moves and its removal, then (D11) what any
     /// track's menu offers after Play and Add to queue: the like entry and the go-to entries. A
     /// "Go to" pick comes back for the sheet to open.
@@ -703,6 +708,18 @@ mod tests {
         assert_eq!(menu_move(0, Move::Top, 5), None, "already on top");
         assert_eq!(menu_move(4, Move::Bottom, 5), None, "already last");
         assert_eq!(menu_move(0, Move::Bottom, 0), None, "an empty queue");
+    }
+
+    #[test]
+    fn an_open_row_menu_counts_as_open_for_the_idle_view() {
+        let mut pane = QueuePane::default();
+        assert!(!pane.menu_open());
+        pane.menu = Some(RowMenu {
+            index: 0,
+            at: (1.0, 2.0),
+            items: Arc::new(Vec::new()),
+        });
+        assert!(pane.menu_open());
     }
 
     #[test]

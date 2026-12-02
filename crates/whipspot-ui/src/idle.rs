@@ -135,8 +135,10 @@ impl IdleMachine {
     /// Feeds one frame at app time `now`; returns the mode to draw.
     pub fn update(&mut self, now: Time, a: Activity) -> Mode {
         self.last_input.get_or_insert(now);
-        if a.left || a.entered {
-            // The hold lasts until the pointer next leaves or re-enters.
+        if (a.left || a.entered) && a.auto_hide {
+            // The hold lasts until the pointer next leaves or re-enters. With the eye off nothing
+            // switches by itself, so a leave or a re-entry has nothing to end: only input,
+            // another toggle, no current track or a focused field does.
             self.held = false;
         }
         if a.moved || a.input || a.neutral {
@@ -674,6 +676,62 @@ mod tests {
         assert_eq!(m.update(S(2), key), Mode::Browse);
         // ...and the hold is over: the still timer idles it again.
         assert_eq!(m.update(S(2 + still()), playing()), Mode::Idle);
+    }
+
+    // The eye off means no automatic switching at all: a title toggle to the now-playing view
+    // stays through leaves, re-entries and any time until input or another toggle.
+    #[test]
+    fn i7_with_auto_hide_off_a_toggled_idle_view_stays_through_a_leave_and_a_re_entry() {
+        let off = Activity {
+            auto_hide: false,
+            ..playing()
+        };
+        let mut m = IdleMachine::new();
+        m.update(S(0), off);
+        let t = Activity {
+            toggle: true,
+            ..off
+        };
+        assert_eq!(m.update(S(1), t), Mode::Idle);
+        let left = Activity { left: true, ..off };
+        assert_eq!(
+            m.update(S(2), left),
+            Mode::Idle,
+            "the leave changes nothing"
+        );
+        assert_eq!(
+            m.update(S(30), off),
+            Mode::Idle,
+            "not after the leave delay either"
+        );
+        let entered = Activity {
+            entered: true,
+            ..off
+        };
+        assert_eq!(m.update(S(31), entered), Mode::Idle, "nor the re-entry");
+        assert_eq!(m.update(S(200), off), Mode::Idle, "nor any still time");
+        assert_eq!(m.deadline(), None, "no switch is due");
+        // Input ends it, and the eye-off rule then keeps the library up.
+        let key = Activity { input: true, ..off };
+        assert_eq!(m.update(S(201), key), Mode::Browse);
+        assert_eq!(m.update(S(400), off), Mode::Browse);
+        // With the eye on the same sequence ends the hold at the leave, as D6 says.
+        let on = playing();
+        let mut m = IdleMachine::new();
+        m.update(S(0), on);
+        let toggle = Activity { toggle: true, ..on };
+        assert_eq!(m.update(S(1), toggle), Mode::Idle);
+        assert_eq!(
+            m.update(S(2), toggle),
+            Mode::Browse,
+            "back to the library, held"
+        );
+        m.update(S(3), Activity { left: true, ..on });
+        assert_eq!(
+            m.update(S(6), on),
+            Mode::Idle,
+            "the leave ended the hold: 2 s later it idles"
+        );
     }
 
     #[test]

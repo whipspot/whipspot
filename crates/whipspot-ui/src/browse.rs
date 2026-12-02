@@ -308,7 +308,7 @@ impl Browse {
     /// Whether a right-click menu of the sheet is open: it holds the idle view off like a focused
     /// text field does.
     pub(crate) fn context_menu_open(&self) -> bool {
-        self.menu.is_some()
+        self.menu.is_some() || self.queue.menu_open()
     }
 
     /// Opens the menu of the track that plays now (the media control's cover or title was
@@ -1112,7 +1112,10 @@ impl Browse {
         let shown = !slot.items().is_empty();
         self.filter_focused = shown && pages::filter_bar(ui, geo.filter, &mut self.filter);
         // A typed filter pages the list to its end, so it matches songs not yet loaded (D8).
-        if shown && let Some(note) = pages::filter_note(&self.filter, slot) {
+        if shown
+            && kind.is_some_and(ListKind::filter_pages)
+            && let Some(note) = pages::filter_note(&self.filter, slot)
+        {
             pages::draw_filter_note(ui, geo.filter, geo.table.right(), look, &note);
         }
         let visible = self

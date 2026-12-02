@@ -553,6 +553,20 @@ pub enum ListKind {
     Releases(ReleaseGroup),
 }
 
+impl ListKind {
+    /// Whether a typed filter pages this list to its end (D8): the library's own track lists
+    /// (Liked, an open playlist or album), whose page sizes bound the requests (Spotify's Liked
+    /// is at most 40). Search results never do: their pages are small (Spotify's hold 10 rows, up
+    /// to 100 requests) or of a size the server chooses, so a filter there covers the rows that
+    /// are loaded, and scrolling loads more.
+    pub fn filter_pages(self) -> bool {
+        matches!(
+            self,
+            ListKind::Liked | ListKind::OpenPlaylist | ListKind::OpenAlbum
+        )
+    }
+}
+
 /// A page taken apart: its items, the offset to ask for next and the list's total.
 type Taken<T> = (Vec<T>, Option<u32>, Option<u32>);
 
@@ -970,9 +984,10 @@ impl LibraryModel {
     /// The request that loads the next page of `kind` while a track filter is typed (D8): a
     /// filter can only match what is loaded, so it pages the list to its end. Due on the same
     /// terms as any page (one in flight, none after a failure, none once the list is complete);
-    /// a blank filter asks for nothing here.
+    /// a blank filter asks for nothing here, and neither does a list [`ListKind::filter_pages`]
+    /// excludes.
     pub fn next_page_for_filter(&mut self, kind: ListKind, filter: &str) -> Option<Request> {
-        if filter.trim().is_empty() {
+        if filter.trim().is_empty() || !kind.filter_pages() {
             return None;
         }
         self.next_page(kind)
@@ -2224,5 +2239,39 @@ mod tests {
         });
         assert!(m.search_albums.is_none());
         assert!(m.search.as_ref().expect("songs").tracks.items().is_empty());
+    }
+
+    #[test]
+    fn f8_a_filter_pages_only_the_librarys_own_lists_never_search_results() {
+        let mut m = ready();
+        m.start_search(
+            "moon",
+            SearchKinds {
+                albums: true,
+                playlists: true,
+            },
+        );
+        // Songs of a search with more pages: a typed filter asks for nothing.
+        let first = m.search_requests();
+        let songs = first
+            .iter()
+            .find(|r| matches!(r.query, LibraryQuery::Search { .. }))
+            .expect("the songs request")
+            .id;
+        m.push_page(LibraryAnswer {
+            request: songs,
+            result: tracks(vec![track(1)], Some(10)),
+        });
+        for kind in [
+            ListKind::Search,
+            ListKind::SearchAlbums,
+            ListKind::SearchPlaylists,
+        ] {
+            assert!(m.next_page_for_filter(kind, "moon").is_none(), "{kind:?}");
+        }
+        // Scrolling still loads the next page of the results.
+        assert!(m.next_page(ListKind::Search).is_some());
+        // The library's own lists do.
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_some());
     }
 }
