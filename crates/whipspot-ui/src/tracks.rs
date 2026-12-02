@@ -14,11 +14,12 @@ use lune_ui::color::Rgba;
 use lune_ui::input::{CursorIcon, Event, Key, NamedKey, PointerButton};
 use lune_ui::paint::{Rect, StrokeStyle, Xform};
 use lune_ui::text::{Spec, Style};
+use lune_ui::theme::Theme as LuneTheme;
 use lune_ui::ui::{Sense, Ui};
 use lune_ui::widgets::button::ButtonKind;
 use lune_ui::widgets::scroll_area::ScrollView;
 use lune_ui::widgets::virtual_list::{
-    Heights, ListOptions, RowCtx, RowKey, SelectionMode, row_fill,
+    HIGHLIGHT_INSET, Heights, ListOptions, RowCtx, RowKey, SelectionMode, row_fill,
 };
 use whipspot_core::player::{PlayerAction, PlayerHandle};
 use whipspot_core::provider::Track;
@@ -436,7 +437,7 @@ impl TrackTable {
                     }
                     tools = mark.hovered.then_some((e.grip, dragging));
                 }
-                draw_row(ui, k, &cols, area, ctx, track, (mark, thumb, form));
+                draw_row(ui, k, &cols, ctx, track, (mark, thumb, form));
                 if let Some((grip, dragging)) = tools {
                     let my = ctx.rect.y + 2.0 + ROW_H / 2.0;
                     if grip {
@@ -625,6 +626,16 @@ fn header(p: &mut P<'_>, k: &Look, cols: &Cols, area: Rect, form: Form) {
     );
 }
 
+/// The rect and corner radius of the list's own hover fill (luneui's `virtual_list` paints exactly
+/// this), so a row fill whipspot draws beside it (the playing row, the forced hover while the queue
+/// is edited) has the same shape (D1).
+fn highlight(ctx: &RowCtx, theme: &LuneTheme) -> (Rect, f32) {
+    (
+        ctx.rect.inset(HIGHLIGHT_INSET.0, HIGHLIGHT_INSET.1),
+        theme.item_radius,
+    )
+}
+
 /// One row: the current or hovered fill, the # slot (number, play glyph or the playing mark), the
 /// cover thumb (`mark.playing` and the registered cover in `thumb`), the title (with the artist
 /// under it and the "Next" tag after it when `mark.next`), the album and the time. The like heart
@@ -633,17 +644,15 @@ fn draw_row(
     ui: &mut Ui<'_>,
     k: &Look,
     cols: &Cols,
-    area: Rect,
     ctx: &RowCtx,
     track: &Track,
     (mark, thumb, form): (RowMark, Option<Art>, Form),
 ) {
+    let (rr, radius) = highlight(ctx, ui.theme());
     let p = ui.painter();
     let ink = k.ink;
     let d = k.decor();
     let playing = mark.playing;
-    let rr = Rect::new(area.x - 4.0, ctx.rect.y + 2.0, area.w + 8.0, ROW_H);
-    let radius = k.radii().card.min(14.0);
     let my = rr.y + rr.h / 2.0;
     if mark.dragging {
         p.push_xform(Xform {
@@ -841,6 +850,29 @@ mod tests {
             viewport: Rect::new(10.0, 20.0, 300.0, 200.0),
             offset: (0.0, offset_y),
         }
+    }
+
+    /// D1: the playing fill is the list's own hover rect and radius, and the row's content keeps
+    /// its midline (slot top + 25).
+    #[test]
+    fn the_row_fill_is_the_lists_hover_rect() {
+        let theme = lune_ui::theme::lunegit_dark::THEME;
+        let slot = Rect::new(12.0, 300.0, 500.0, ROW_PITCH);
+        let ctx = RowCtx {
+            index: 3,
+            key: RowKey(3),
+            rect: slot,
+            hovered: false,
+            selected: false,
+            cursor: false,
+            focus_visible: false,
+            fill: [0, 0, 0, 0],
+            scroll_x: 0.0,
+        };
+        let (r, radius) = highlight(&ctx, &theme);
+        assert_eq!(r, slot.inset(HIGHLIGHT_INSET.0, HIGHLIGHT_INSET.1));
+        assert_eq!(radius, theme.item_radius);
+        assert_eq!(r.y + r.h / 2.0, slot.y + 25.0);
     }
 
     #[test]
