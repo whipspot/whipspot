@@ -250,6 +250,19 @@ impl<T> Slot<T> {
         }
     }
 
+    /// Sets where the list stands (tests of the views over a list part-way through its pages).
+    #[cfg(test)]
+    pub(crate) fn set_paging(
+        &mut self,
+        next_offset: Option<u32>,
+        total: Option<u32>,
+        failed: bool,
+    ) {
+        self.next_offset = next_offset;
+        self.total = total;
+        self.failed = failed;
+    }
+
     /// The list's size when the provider told it (a page's total), else `None`.
     pub fn total(&self) -> Option<u32> {
         self.total
@@ -882,6 +895,27 @@ impl LibraryModel {
             ListKind::OpenAlbum => self.open_album.as_mut()?.tracks.request(ids),
             ListKind::Search => self.search.as_mut()?.tracks.request(ids),
             ListKind::Releases(g) => self.open_artist.as_mut()?.groups[group_index(g)].request(ids),
+        }
+    }
+
+    /// The request that loads the next page of `kind` while a track filter is typed (D8): a
+    /// filter can only match what is loaded, so it pages the list to its end. Due on the same
+    /// terms as any page (one in flight, none after a failure, none once the list is complete);
+    /// a blank filter asks for nothing here.
+    pub fn next_page_for_filter(&mut self, kind: ListKind, filter: &str) -> Option<Request> {
+        if filter.trim().is_empty() {
+            return None;
+        }
+        self.next_page(kind)
+    }
+
+    /// Asks for the next page `filter` wants (see [`Self::next_page_for_filter`]).
+    pub fn request_for_filter(&mut self, kind: ListKind, filter: &str, player: &PlayerHandle) {
+        if self.active.is_none() {
+            return;
+        }
+        if let Some(request) = self.next_page_for_filter(kind, filter) {
+            self.send(player, request);
         }
     }
 
@@ -1597,6 +1631,78 @@ mod tests {
             popular: (1..=popular).map(track).collect(),
             releases: first,
         }
+    }
+
+    /// The query's offset.
+    fn offset_of(r: &Request) -> u32 {
+        match &r.query {
+            LibraryQuery::Liked { offset } => *offset,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn f8_a_typed_filter_pages_the_list_one_request_at_a_time_to_its_end() {
+        let mut m = ready();
+        // A blank filter asks for nothing (the list's own scrolling does).
+        assert!(m.next_page_for_filter(ListKind::Liked, "").is_none());
+        assert!(m.next_page_for_filter(ListKind::Liked, "   ").is_none());
+        // Typed: the first page, and only one request in flight.
+        let r0 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("first");
+        assert_eq!(offset_of(&r0), 0);
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        // The answer brings the next request, at the offset it named.
+        m.push_page(LibraryAnswer {
+            request: r0.id,
+            result: tracks(vec![track(1), track(2)], Some(2)),
+        });
+        let r1 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("second");
+        assert_eq!(offset_of(&r1), 2);
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        // The filter cleared: nothing more is asked for, the list keeps what it has.
+        assert!(m.next_page_for_filter(ListKind::Liked, "").is_none());
+        // The last page ends it: no further request, however long the filter stays.
+        m.push_page(LibraryAnswer {
+            request: r1.id,
+            result: tracks(vec![track(3)], None),
+        });
+        assert_eq!(m.liked.items().len(), 3);
+        assert!(!m.liked.has_more());
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+    }
+
+    #[test]
+    fn f8_a_failed_page_stops_the_filter_paging_until_a_retry() {
+        let mut m = ready();
+        let r0 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("first");
+        m.push_page(LibraryAnswer {
+            request: r0.id,
+            result: tracks(vec![track(1)], Some(1)),
+        });
+        let r1 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("second");
+        m.push_page(LibraryAnswer {
+            request: r1.id,
+            result: Err(LibraryError::new(LibErrorKind::Http, "x")),
+        });
+        assert!(m.liked.failed());
+        // No retry loop of its own, frame after frame.
+        for _ in 0..5 {
+            assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        }
+        // The user's Retry clears the failure and the filter carries on from where it stopped.
+        m.liked.failed = false;
+        let again = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("after retry");
+        assert_eq!(offset_of(&again), 1);
     }
 
     fn answer(m: &mut LibraryModel, request: RequestId, page: LibraryPage) {

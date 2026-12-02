@@ -560,6 +560,9 @@ pub(crate) fn album_page(
         out.filter_focused = !items.is_empty() && pages::filter_bar(ui, filter_r, filter);
         if !items.is_empty() {
             page_box(BoxKind::Control, filter_r);
+            if let Some(note) = pages::filter_note(filter, slot) {
+                pages::draw_filter_note(ui, filter_r, lx + tw, k, &note);
+            }
         }
         let form = Form {
             album_page: true,

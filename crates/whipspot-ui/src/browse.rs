@@ -963,6 +963,10 @@ impl Browse {
         };
         let shown = !slot.items().is_empty();
         self.filter_focused = shown && pages::filter_bar(ui, geo.filter, &mut self.filter);
+        // A typed filter pages the list to its end, so it matches songs not yet loaded (D8).
+        if shown && let Some(note) = pages::filter_note(&self.filter, slot) {
+            pages::draw_filter_note(ui, geo.filter, geo.table.right(), look, &note);
+        }
         let visible = self
             .visible
             .get(route, &self.filter, slot.serial(), slot.items());
@@ -1010,6 +1014,8 @@ impl Browse {
                 self.library.retry(kind, player);
             } else if result.more {
                 self.library.request(kind, player);
+            } else {
+                self.library.request_for_filter(kind, &self.filter, player);
             }
         }
     }
@@ -1230,6 +1236,9 @@ impl Browse {
             self.library.retry(ListKind::OpenAlbum, player);
         } else if want_more {
             self.library.request(ListKind::OpenAlbum, player);
+        } else {
+            self.library
+                .request_for_filter(ListKind::OpenAlbum, &self.filter, player);
         }
     }
 
