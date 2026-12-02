@@ -300,6 +300,8 @@ impl Provider for LocalProvider {
                 likes: true,
                 explore: true,
                 save_albums: false,
+                search_albums: false,
+                search_playlists: false,
             },
             auth_steps: vec![],
         }

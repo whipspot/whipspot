@@ -14,6 +14,8 @@ pub struct FakeProvider {
     caps_likes: bool,
     caps_explore: bool,
     caps_save_albums: bool,
+    caps_search_albums: bool,
+    caps_search_playlists: bool,
     hosts: &'static [&'static str],
     pub calls: Mutex<Vec<String>>,
     /// Logged at each load as `owner <id or ->` (the engine's source owner then).
@@ -30,6 +32,8 @@ impl FakeProvider {
             caps_likes: false,
             caps_explore: false,
             caps_save_albums: false,
+            caps_search_albums: false,
+            caps_search_playlists: false,
             hosts: &[],
             calls: Mutex::new(vec![]),
             owner: None,
@@ -72,6 +76,18 @@ impl FakeProvider {
         self
     }
 
+    /// Declare `caps.search_albums` (the fake then answers empty pages).
+    pub fn with_caps_search_albums(mut self, v: bool) -> Self {
+        self.caps_search_albums = v;
+        self
+    }
+
+    /// Declare `caps.search_playlists` (the fake then answers empty pages).
+    pub fn with_caps_search_playlists(mut self, v: bool) -> Self {
+        self.caps_search_playlists = v;
+        self
+    }
+
     pub fn with_image_hosts(mut self, hosts: &'static [&'static str]) -> Self {
         self.hosts = hosts;
         self
@@ -106,6 +122,8 @@ impl Provider for FakeProvider {
                 likes: self.caps_likes,
                 explore: self.caps_explore,
                 save_albums: self.caps_save_albums,
+                search_albums: self.caps_search_albums,
+                search_playlists: self.caps_search_playlists,
             },
             auth_steps: vec![AuthStepInfo {
                 id: "main",
@@ -254,6 +272,34 @@ impl Library for FakeProvider {
         _o: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async { Ok(empty_tracks()) })
+    }
+    fn search_albums<'a>(
+        &'a self,
+        _q: &'a str,
+        _o: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        Box::pin(async {
+            Ok(AlbumPage {
+                items: vec![],
+                skipped: 0,
+                next_offset: None,
+                total: Some(0),
+            })
+        })
+    }
+    fn search_playlists<'a>(
+        &'a self,
+        _q: &'a str,
+        _o: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        Box::pin(async {
+            Ok(PlaylistPage {
+                items: vec![],
+                skipped: 0,
+                next_offset: None,
+                total: Some(0),
+            })
+        })
     }
 }
 

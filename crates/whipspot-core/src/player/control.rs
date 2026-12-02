@@ -1845,6 +1845,14 @@ impl Control {
                     LibraryQuery::Search { query, offset } => {
                         lib.search(&query, offset).await.map(LibraryPage::Tracks)
                     }
+                    LibraryQuery::SearchAlbums { query, offset } => lib
+                        .search_albums(&query, offset)
+                        .await
+                        .map(LibraryPage::Albums),
+                    LibraryQuery::SearchPlaylists { query, offset } => lib
+                        .search_playlists(&query, offset)
+                        .await
+                        .map(LibraryPage::Playlists),
                     LibraryQuery::Artist { uri } => lib.artist(&uri).await.map(LibraryPage::Artist),
                     LibraryQuery::Album { uri } => {
                         lib.album(&uri).await.map(LibraryPage::AlbumDetail)

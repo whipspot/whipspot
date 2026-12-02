@@ -177,6 +177,16 @@ pub enum LibraryQuery {
         query: String,
         offset: u32,
     },
+    /// Album search (`Library::search_albums`), answered as [`LibraryPage::Albums`].
+    SearchAlbums {
+        query: String,
+        offset: u32,
+    },
+    /// Playlist search (`Library::search_playlists`), answered as [`LibraryPage::Playlists`].
+    SearchPlaylists {
+        query: String,
+        offset: u32,
+    },
     /// Open an artist by URI (`Library::artist`).
     Artist {
         uri: String,

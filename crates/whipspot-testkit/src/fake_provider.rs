@@ -27,6 +27,8 @@ pub struct FakeProvider {
     has_library: bool,
     caps_library: bool,
     caps_explore: bool,
+    caps_search_albums: bool,
+    caps_search_playlists: bool,
     /// Every trait call in order (`load <uri> <play> <pos>`, `play`, `pause`, `stop`,
     /// `seek <ms>`, `preload:<uri>`, `login <step>`, `logout <step>`, `liked <n>`,
     /// `set_liked <uri> <bool>`, `check_changes`, and with a remote `remote play`, `remote pause`, `remote next`,
@@ -65,6 +67,8 @@ impl FakeProvider {
             has_library: library,
             caps_library: library,
             caps_explore: false,
+            caps_search_albums: false,
+            caps_search_playlists: false,
             calls: Mutex::new(vec![]),
             fail_uris: Mutex::new(HashSet::new()),
             load_delay: Mutex::new(None),
@@ -183,6 +187,19 @@ impl FakeProvider {
         self
     }
 
+    /// Declare `caps.search_albums`: the call answers like every other library call (always
+    /// logged out). Needs a library.
+    pub fn with_caps_search_albums(mut self, v: bool) -> Self {
+        self.caps_search_albums = v;
+        self
+    }
+
+    /// Declare `caps.search_playlists`: as [`Self::with_caps_search_albums`].
+    pub fn with_caps_search_playlists(mut self, v: bool) -> Self {
+        self.caps_search_playlists = v;
+        self
+    }
+
     fn log(&self, s: impl Into<String>) {
         self.calls.lock().unwrap().push(s.into());
     }
@@ -202,6 +219,8 @@ impl Provider for FakeProvider {
                 likes: self.likes.lock().unwrap().on,
                 explore: self.caps_explore,
                 save_albums: false,
+                search_albums: self.caps_search_albums,
+                search_playlists: self.caps_search_playlists,
             },
             auth_steps: vec![AuthStepInfo {
                 id: "main",
@@ -375,6 +394,20 @@ impl Library for FakeProvider {
         _q: &'a str,
         _o: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
+        Box::pin(async { Err(logged_out()) })
+    }
+    fn search_albums<'a>(
+        &'a self,
+        _q: &'a str,
+        _o: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        Box::pin(async { Err(logged_out()) })
+    }
+    fn search_playlists<'a>(
+        &'a self,
+        _q: &'a str,
+        _o: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
         Box::pin(async { Err(logged_out()) })
     }
     fn artist<'a>(&'a self, _uri: &'a str) -> BoxFuture<'a, Result<ArtistPage, LibraryError>> {

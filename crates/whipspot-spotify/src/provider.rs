@@ -299,6 +299,8 @@ impl Provider for SpotifyProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
+                search_albums: false,
+                search_playlists: false,
             },
             auth_steps,
         }

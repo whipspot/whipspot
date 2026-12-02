@@ -1671,6 +1671,8 @@ mod tests {
                     likes: true,
                     explore,
                     save_albums: false,
+                    search_albums: false,
+                    search_playlists: false,
                 },
                 auth_steps: Vec::new(),
             },

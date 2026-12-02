@@ -590,6 +590,8 @@ impl Provider for DemoProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
+                search_albums: true,
+                search_playlists: true,
             },
             auth_steps: vec![
                 AuthStepInfo {
@@ -851,6 +853,64 @@ impl Library for DemoProvider {
                 next_offset,
                 total,
                 truncated: false,
+            })
+        })
+    }
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        Box::pin(async move {
+            self.require_login()?;
+            let q = query.trim().to_lowercase();
+            let hits: Vec<Album> = if q.is_empty() {
+                Vec::new()
+            } else {
+                self.content
+                    .albums
+                    .iter()
+                    .map(|(a, _)| a)
+                    .filter(|a| {
+                        a.name.to_lowercase().contains(&q) || a.artist.to_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let (items, next_offset, total) = page(&hits, offset);
+            Ok(AlbumPage {
+                items,
+                skipped: 0,
+                next_offset,
+                total,
+            })
+        })
+    }
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        Box::pin(async move {
+            self.require_login()?;
+            let q = query.trim().to_lowercase();
+            let hits: Vec<Playlist> = if q.is_empty() {
+                Vec::new()
+            } else {
+                self.content
+                    .playlists
+                    .iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| p.name.to_lowercase().contains(&q))
+                    .cloned()
+                    .collect()
+            };
+            let (items, next_offset, total) = page(&hits, offset);
+            Ok(PlaylistPage {
+                items,
+                skipped: 0,
+                next_offset,
+                total,
             })
         })
     }

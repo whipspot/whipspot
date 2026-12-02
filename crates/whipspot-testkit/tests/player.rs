@@ -643,7 +643,7 @@ async fn a_library_request_answers_with_its_request_id() {
     }
 }
 
-// The explore queries are dispatched like the others and answer with their request id.
+// The explore and the album and playlist search queries are dispatched like the others and answer with their request id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explore_requests_answer_with_their_request_id() {
     let r = rig();
@@ -657,6 +657,14 @@ async fn explore_requests_answer_with_their_request_id() {
         LibraryQuery::ArtistReleases {
             uri: "fakea:artist:1".into(),
             group: whipspot_core::provider::ReleaseGroup::All,
+            offset: 0,
+        },
+        LibraryQuery::SearchAlbums {
+            query: "x".into(),
+            offset: 0,
+        },
+        LibraryQuery::SearchPlaylists {
+            query: "x".into(),
             offset: 0,
         },
     ];

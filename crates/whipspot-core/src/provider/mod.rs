@@ -168,6 +168,26 @@ pub trait Library: Send + Sync {
         query: &'a str,
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>>;
+    /// One page of album search results for `query`, from `offset`. Only when
+    /// `caps.search_albums`.
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        let _ = (query, offset);
+        Box::pin(async { Err(search_unsupported()) })
+    }
+    /// One page of playlist search results for `query`, from `offset`. Only when
+    /// `caps.search_playlists`.
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        let _ = (query, offset);
+        Box::pin(async { Err(search_unsupported()) })
+    }
     /// Whether each of `uris` is saved (liked): one bool per uri, in the same order. Only when
     /// `caps.likes`.
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {
@@ -219,6 +239,13 @@ pub trait Library: Send + Sync {
 
 fn likes_unsupported() -> LibraryError {
     LibraryError::new(LibErrorKind::InvalidArgument, "likes are not supported")
+}
+
+fn search_unsupported() -> LibraryError {
+    LibraryError::new(
+        LibErrorKind::InvalidArgument,
+        "albums and playlists cannot be searched here",
+    )
 }
 
 fn explore_unsupported() -> LibraryError {
