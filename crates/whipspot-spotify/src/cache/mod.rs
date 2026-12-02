@@ -130,6 +130,9 @@ impl LibraryCache {
     /// Forget every list, in memory and on disk (the Web login changed or ended, or the account
     /// differs). Anything begun before it discards its result.
     pub(crate) async fn clear(&self) {
+        // Exclusive with a disk load across the bump and the deletion: a load either ends
+        // before (and is reset here) or reads the folder after it is empty.
+        let _l = self.load_lock.lock().await;
         {
             let mut st = self.lock();
             self.generation.fetch_add(1, Ordering::SeqCst);

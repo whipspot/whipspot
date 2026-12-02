@@ -64,13 +64,12 @@ impl Library for SpotifyProvider {
 
     fn liked_tracks(&self, offset: u32) -> BoxFuture<'_, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
             let r = match &self.cache {
                 Some(c) => c.liked_tracks(offset).await,
                 None => self.api.liked_tracks(offset).await,
             };
-            logged(self.seen(r).await, || {
-                format!("liked tracks offset {offset}")
-            })
+            logged(r, || format!("liked tracks offset {offset}"))
         })
     }
 
@@ -150,13 +149,12 @@ impl Library for SpotifyProvider {
 
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {
         Box::pin(async move {
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
             let r = match &self.cache {
                 Some(c) => c.liked(uris).await,
                 None => self.api.liked(uris).await,
             };
-            logged(self.seen(r).await, || {
-                format!("liked check of {} uris", uris.len())
-            })
+            logged(r, || format!("liked check of {} uris", uris.len()))
         })
     }
 

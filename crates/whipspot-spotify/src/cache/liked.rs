@@ -48,10 +48,24 @@ pub(super) struct LikedState {
     reload_running: bool,
     /// A walk or sync holds `liked_sync`.
     syncing: bool,
-    /// Tracks unliked in the app while a walk or sync runs: left out of its result.
-    pending_unlikes: HashSet<String>,
-    /// A like was made while a walk ran: a head sync follows it.
+    /// A like or unlike was made in the app while a sync or reload ran: its result is
+    /// discarded (the list it read may have shifted under it).
+    dirty: bool,
+    /// Bumped whenever the prefix is dropped, so a page fetched for the old one is not added.
+    prefix_epoch: u64,
+    /// A like was made in the app: a head sync follows as soon as a complete list exists and
+    /// no walk holds the list.
     resync: bool,
+}
+
+/// What [`LibraryCache::install_liked`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    Yes,
+    /// A like or unlike in the app during the sync: nothing installed.
+    Dirty,
+    /// A clear came first: nothing installed.
+    Stale,
 }
 
 struct PrefixPage {
@@ -157,6 +171,7 @@ impl<'a> SyncGuard<'a> {
         let mut st = cache.lock();
         if cache.generation() == g0 {
             st.liked.syncing = true;
+            st.liked.dirty = false;
         }
         SyncGuard { cache, g0 }
     }
@@ -167,7 +182,6 @@ impl Drop for SyncGuard<'_> {
         let mut st = self.cache.lock();
         if self.cache.generation() == self.g0 {
             st.liked.syncing = false;
-            st.liked.pending_unlikes.clear();
         }
     }
 }
@@ -216,7 +230,11 @@ impl LibraryCache {
     /// own call, which fails as before.
     pub(crate) async fn liked_tracks(self: &Arc<Self>, offset: u32) -> Result<TrackPage, Error> {
         if !self.login_ok().await {
-            return self.api.liked_tracks(offset).await;
+            let r = self.api.liked_tracks(offset).await;
+            if let Err(e) = &r {
+                self.on_error(e).await;
+            }
+            return r;
         }
         if offset >= LIBRARY_MAX_ROWS {
             return Err(Error::InvalidOffset);
@@ -248,9 +266,9 @@ impl LibraryCache {
         if let Some(p) = self.prefix_page(offset) {
             return Ok(p);
         }
-        let g0 = self.generation();
+        let mark = self.prefix_mark();
         let p = self.fetch_liked(offset).await?;
-        self.append_prefix(g0, offset, &p);
+        self.append_prefix(mark, offset, &p);
         Ok(to_track_page(&p))
     }
 
@@ -275,6 +293,15 @@ impl LibraryCache {
         l.entry.is_none() && !l.prefix_done && l.prefix_next == offset
     }
 
+    /// The Web API's like check; a `WebNotLoggedIn` clears the cache.
+    async fn api_liked(&self, uris: &[String]) -> Result<Vec<bool>, Error> {
+        let r = self.api.liked(uris).await;
+        if let Err(e) = &r {
+            self.on_error(e).await;
+        }
+        r
+    }
+
     /// One page from the network; a `WebNotLoggedIn` clears the cache.
     async fn fetch_liked(&self, offset: u32) -> Result<LikedPage, Error> {
         let r = self.api.liked_page(offset).await;
@@ -284,21 +311,26 @@ impl LibraryCache {
         r
     }
 
-    /// Adds `page` to the prefix when it continues it in the generation it was fetched in.
-    fn append_prefix(&self, g0: u64, offset: u32, page: &LikedPage) {
+    /// The generation and prefix epoch a fetch for the prefix starts in.
+    fn prefix_mark(&self) -> (u64, u64) {
+        let st = self.lock();
+        (self.generation(), st.liked.prefix_epoch)
+    }
+
+    /// Adds `page` to the prefix when it continues it in the generation and prefix epoch it was
+    /// fetched in.
+    fn append_prefix(&self, (g0, epoch): (u64, u64), offset: u32, page: &LikedPage) {
         let mut st = self.lock();
         let l = &mut st.liked;
-        if self.generation() != g0 || l.entry.is_some() || l.prefix_done || l.prefix_next != offset
+        if self.generation() != g0
+            || l.prefix_epoch != epoch
+            || l.entry.is_some()
+            || l.prefix_done
+            || l.prefix_next != offset
         {
             return;
         }
-        let mut page = page.clone();
-        if !l.pending_unlikes.is_empty() {
-            page.entries.retain(|e| {
-                e.as_ref()
-                    .is_none_or(|(t, _)| !l.pending_unlikes.contains(&t.uri))
-            });
-        }
+        let page = page.clone();
         match page.next_offset {
             Some(n) if n > offset => l.prefix_next = n,
             _ => l.prefix_done = true,
@@ -337,6 +369,7 @@ impl LibraryCache {
                     (!st.liked.prefix_done).then_some(st.liked.prefix_next)
                 };
                 let Some(next) = next else {
+                    let (_, epoch) = self.prefix_mark();
                     let Some(account) = self.account_check(g0).await else {
                         break;
                     };
@@ -344,6 +377,10 @@ impl LibraryCache {
                         let st = self.lock();
                         if self.generation() != g0 || st.liked.entry.is_some() {
                             break;
+                        }
+                        // A like or unlike dropped the prefix meanwhile: walk it again.
+                        if st.liked.prefix_epoch != epoch || !st.liked.prefix_done {
+                            continue;
                         }
                         entry_from_prefix(&st.liked, account)
                     };
@@ -361,10 +398,14 @@ impl LibraryCache {
                 if !self.is_prefix_next(next) {
                     continue;
                 }
+                let mark = self.prefix_mark();
+                if mark.0 != g0 {
+                    break;
+                }
                 match self.fetch_liked(next).await {
                     Ok(p) => {
                         fetched += 1;
-                        self.append_prefix(g0, next, &p);
+                        self.append_prefix(mark, next, &p);
                     }
                     Err(e) => {
                         log::info!("spotify cache: liked fill stopped ({})", e.kind());
@@ -382,23 +423,20 @@ impl LibraryCache {
         self.after_sync();
     }
 
-    /// Swaps in a complete list (unless a clear came first), leaving out the tracks unliked
-    /// during the walk, and writes it. `notify`: a list that replaced an older one sends one
-    /// `LibraryChanged`.
-    fn install_liked(self: &Arc<Self>, g0: u64, mut entry: Entry, notify: bool) -> bool {
+    /// Swaps in a complete list and writes it, unless a clear came first or (for a sync or a
+    /// reload) a like or unlike in the app made the walk's result suspect. `notify`: a list that
+    /// replaced an older one sends one `LibraryChanged`.
+    fn install_liked(self: &Arc<Self>, g0: u64, entry: Entry, notify: bool) -> Installed {
         let replaced = {
             let mut st = self.lock();
             if self.generation() != g0 {
-                return false;
+                return Installed::Stale;
             }
             let l = &mut st.liked;
-            if let Rows::Tracks(rows) = &mut entry.rows {
-                let before = rows.len();
-                rows.retain(|r| !l.pending_unlikes.contains(&r.track.uri));
-                entry.total = entry.total.saturating_sub(count(before - rows.len()));
-                entry.stamp = newest(rows);
+            if l.syncing && l.dirty {
+                log::info!("spotify cache: liked changed in the app during a sync, walking again");
+                return Installed::Dirty;
             }
-            l.pending_unlikes.clear();
             let replaced = l.entry.is_some();
             l.entry = Some(Arc::new(entry));
             l.from_disk = false;
@@ -411,7 +449,7 @@ impl LibraryCache {
         if replaced && notify {
             self.changed();
         }
-        true
+        Installed::Yes
     }
 
     /// Starts a full reload in the background unless one runs.
@@ -431,6 +469,7 @@ impl LibraryCache {
     /// Walks the whole list from offset 0 into a fresh list and installs it over the old one,
     /// which serves until then.
     async fn reload_liked(self: Arc<Self>, g0: u64) {
+        let mut again = false;
         {
             let _g = self.liked_sync.lock().await;
             let _s = SyncGuard::new(&self, g0);
@@ -442,7 +481,8 @@ impl LibraryCache {
                     "spotify cache: liked reloaded from network ({} rows)",
                     rows.len()
                 );
-                self.install_liked(g0, liked_entry(account, rows, total), true);
+                again = self.install_liked(g0, liked_entry(account, rows, total), true)
+                    == Installed::Dirty;
             }
         }
         {
@@ -450,6 +490,9 @@ impl LibraryCache {
             if self.generation() == g0 {
                 st.liked.reload_running = false;
             }
+        }
+        if again {
+            self.spawn_reload();
         }
         self.after_sync();
     }
@@ -504,12 +547,15 @@ impl LibraryCache {
         want: Option<LikedStamp>,
         notify: bool,
     ) -> Result<bool, Error> {
+        self.load_liked().await;
         let g0 = self.generation();
         let _s = SyncGuard::new(self, g0);
         let Some(old) = self.complete_liked() else {
             self.ensure_fill();
             return Ok(false);
         };
+        // This sync answers any like made before it.
+        self.lock().liked.resync = false;
         let Some(account) = self.account_check(g0).await else {
             return Ok(false);
         };
@@ -586,13 +632,27 @@ impl LibraryCache {
         if fresh.is_empty() && fresh_skipped == 0 {
             return Ok(false);
         }
+        // The oldest rows drop off past the cap, as an API walk would stop there.
+        merged.truncate(LIBRARY_MAX_ROWS as usize);
         log::info!("spotify cache: liked head sync added {} rows", fresh.len());
-        Ok(self.install_liked(g0, liked_entry(account, merged, count_now), notify))
+        match self.install_liked(g0, liked_entry(account, merged, count_now), notify) {
+            Installed::Yes => Ok(true),
+            Installed::Dirty => {
+                self.lock().liked.resync = true;
+                Ok(false)
+            }
+            Installed::Stale => Ok(false),
+        }
     }
 
     /// A like made during a walk asked for a head sync after it.
+    /// Consumed only once a complete list exists: until then the fill's own end calls this.
     fn after_sync(self: &Arc<Self>) {
-        let resync = std::mem::take(&mut self.lock().liked.resync);
+        let resync = {
+            let mut st = self.lock();
+            let l = &mut st.liked;
+            l.entry.is_some() && std::mem::take(&mut l.resync)
+        };
         if resync {
             let this = self.clone();
             self.spawn(async move {
@@ -624,11 +684,11 @@ impl LibraryCache {
     /// the Web API.
     pub(crate) async fn liked(self: &Arc<Self>, uris: &[String]) -> Result<Vec<bool>, Error> {
         if !self.login_ok().await {
-            return self.api.liked(uris).await;
+            return self.api_liked(uris).await;
         }
         self.load_liked().await;
         let Some(e) = self.complete_liked() else {
-            return self.api.liked(uris).await;
+            return self.api_liked(uris).await;
         };
         self.verify_once();
         let have: HashSet<&str> = rows(&e).iter().map(|r| r.track.uri.as_str()).collect();
@@ -643,7 +703,7 @@ impl LibraryCache {
         }
         if !rest.is_empty() {
             let ask: Vec<String> = rest.iter().map(|&i| uris[i].clone()).collect();
-            let answers = self.api.liked(&ask).await?;
+            let answers = self.api_liked(&ask).await?;
             for (&i, a) in rest.iter().zip(answers) {
                 out[i] = a;
             }
@@ -651,68 +711,70 @@ impl LibraryCache {
         Ok(out)
     }
 
-    /// After a successful `set_liked` of `uri`: an unlike removes the track locally, a like runs
-    /// a head sync (its failure is ignored) or, while a walk runs, makes one follow it. Album
-    /// URIs change nothing here.
+    /// After a successful `set_liked` of `uri`: an unlike removes the track from the complete
+    /// list, a like runs a head sync (its failure is ignored), or a head sync follows the walk
+    /// that holds the list. A sync or reload running meanwhile discards its result and runs
+    /// again; without a complete list the prefix is dropped and the fill starts again at offset
+    /// 0. Album URIs change nothing here.
     pub(crate) async fn after_set_liked(self: &Arc<Self>, uri: &str, liked: bool) {
         if !is_track_uri(uri) || !self.login_ok().await {
             return;
         }
+        // A write may be the first library call of a session: the list to edit is on disk.
+        self.load_liked().await;
         let g0 = self.generation();
-        if !liked {
-            self.unlike_local(g0, uri);
-            return;
-        }
-        self.lock().liked.pending_unlikes.remove(uri);
-        match self.liked_sync.try_lock() {
-            Ok(g) => {
-                if self.complete_liked().is_some() {
-                    let _ = self.head_sync_locked(None, false).await;
-                    drop(g);
-                } else {
-                    self.lock().liked.resync = true;
-                    drop(g);
-                    self.ensure_fill();
-                }
-                self.after_sync();
-            }
-            Err(_) => self.lock().liked.resync = true,
-        }
-    }
-
-    fn unlike_local(self: &Arc<Self>, g0: u64, uri: &str) {
-        let changed = {
+        let (complete, changed) = {
             let mut st = self.lock();
             if self.generation() != g0 {
                 return;
             }
             let l = &mut st.liked;
-            if l.syncing {
-                l.pending_unlikes.insert(uri.to_owned());
-            }
-            for p in &mut l.prefix {
-                p.page
-                    .entries
-                    .retain(|e| e.as_ref().is_none_or(|(t, _)| t.uri != uri));
-            }
-            match &l.entry {
-                Some(e) if rows(e).iter().any(|r| r.track.uri == uri) => {
-                    let mut new = (**e).clone();
-                    if let Rows::Tracks(rows) = &mut new.rows {
-                        let before = rows.len();
-                        rows.retain(|r| r.track.uri != uri);
-                        new.total = new.total.saturating_sub(count(before - rows.len()));
-                        new.stamp = newest(rows);
+            match l.entry.clone() {
+                Some(e) => {
+                    // A running sync or reload read a list that may have shifted under it.
+                    if l.syncing {
+                        l.dirty = true;
+                        l.resync = true;
                     }
-                    l.entry = Some(Arc::new(new));
-                    true
+                    // Set before `try_lock` below, so a walk ending meanwhile cannot miss it.
+                    if liked {
+                        l.resync = true;
+                    }
+                    let changed = !liked && rows(&e).iter().any(|r| r.track.uri == uri);
+                    if changed {
+                        let mut new = (*e).clone();
+                        if let Rows::Tracks(rows) = &mut new.rows {
+                            let before = rows.len();
+                            rows.retain(|r| r.track.uri != uri);
+                            new.total = new.total.saturating_sub(count(before - rows.len()));
+                            new.stamp = newest(rows);
+                        }
+                        l.entry = Some(Arc::new(new));
+                    }
+                    (true, changed)
                 }
-                _ => false,
+                None => {
+                    // The prefix was read before this change: walk it again from offset 0.
+                    l.prefix.clear();
+                    l.prefix_next = 0;
+                    l.prefix_done = false;
+                    l.prefix_epoch += 1;
+                    (false, false)
+                }
             }
         };
         if changed {
             log::debug!("spotify cache: liked row removed after an unlike");
             self.persist_liked(g0);
         }
+        if !complete {
+            self.ensure_fill();
+            return;
+        }
+        if liked && let Ok(g) = self.liked_sync.try_lock() {
+            let _ = self.head_sync_locked(None, false).await;
+            drop(g);
+        }
+        self.after_sync();
     }
 }

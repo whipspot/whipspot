@@ -115,14 +115,15 @@ impl AuthFlow for SpotifyProvider {
                     let id = input.get(INPUT_CLIENT_ID).unwrap_or("");
                     let result = self.auth.login_web(id).await;
                     // The cached library belongs to the login that was stored: a new login (maybe
-                    // another account) or a failed write that cleared it ends it (D8).
-                    if matches!(result, Ok(()) | Err(AuthError::CredentialStore))
-                        && let Some(c) = &self.cache
-                    {
-                        c.clear().await;
+                    // another account) or a failed write that cleared it ends it (D8). The user
+                    // id goes first, so an account check started meanwhile asks again.
+                    if matches!(result, Ok(()) | Err(AuthError::CredentialStore)) {
+                        self.api.forget_user();
+                        if let Some(c) = &self.cache {
+                            c.clear().await;
+                        }
                     }
                     result.map_err(fail)?;
-                    self.api.forget_user();
                     self.watch.reset();
                 }
                 STEP_CONNECT if self.connect.is_some() => {

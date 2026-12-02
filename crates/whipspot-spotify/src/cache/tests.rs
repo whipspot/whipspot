@@ -41,6 +41,15 @@ struct Server {
     /// The n-th `/me/tracks` request (1-based) answers 500.
     fail_tracks_request: Mutex<Option<usize>>,
     tracks_requests: AtomicUsize,
+    /// The n-th `/me/tracks` request waits: it says so on the first channel and answers once
+    /// the second one says go.
+    pause: Mutex<Option<Pause>>,
+}
+
+struct Pause {
+    at: usize,
+    reached: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
 }
 
 impl Server {
@@ -52,6 +61,7 @@ impl Server {
             unauthorized: AtomicBool::new(false),
             fail_tracks_request: Mutex::new(None),
             tracks_requests: AtomicUsize::new(0),
+            pause: Mutex::new(None),
         })
     }
 
@@ -90,6 +100,11 @@ impl Server {
             }
             if *self.fail_tracks_request.lock().unwrap() == Some(n) {
                 return status(500);
+            }
+            let pause = self.pause.lock().unwrap().take_if(|p| p.at == n);
+            if let Some(p) = pause {
+                p.reached.send(()).unwrap();
+                p.go.recv().unwrap();
             }
             let param = |k: &str| {
                 q.split('&')
@@ -199,14 +214,17 @@ fn track(i: u32) -> Track {
     }
 }
 
-/// A folder holding a complete `liked.json` of the server's list, for `account`.
+/// A folder holding a complete `liked.json` of the server's list (cut at the row cap), for
+/// `account`.
 fn dir_with_file(server: &Server, account: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    let all = server.liked.lock().unwrap().len();
     let rows: Vec<TrackRow> = server
         .liked
         .lock()
         .unwrap()
         .iter()
+        .take(crate::webapi::LIBRARY_MAX_ROWS as usize)
         .map(|(i, at)| TrackRow {
             track: track(*i),
             added_at: Some(at.clone()),
@@ -215,7 +233,7 @@ fn dir_with_file(server: &Server, account: &str) -> tempfile::TempDir {
     let entry = Entry {
         account: account.to_owned(),
         stamp: rows.first().and_then(|r| r.added_at.clone()),
-        total: rows.len() as u32,
+        total: all as u32,
         fetched_at: 1,
         rows: Rows::Tracks(rows),
     };
@@ -544,4 +562,101 @@ async fn a_corrupt_file_goes_to_the_network() {
     assert_eq!(r.tracks_requests(), 1);
     r.cache.settle().await;
     assert_eq!(r.file_uris().unwrap(), r.server.uris());
+}
+
+/// Holds the `at`-th `/me/tracks` request; the returned pair waits for it and releases it.
+fn pause_at(
+    server: &Server,
+    at: usize,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    *server.pause.lock().unwrap() = Some(Pause {
+        at,
+        reached: reached_tx,
+        go: go_rx,
+    });
+    (reached, go)
+}
+
+async fn wait(rx: std::sync::mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || rx.recv().unwrap())
+        .await
+        .unwrap();
+}
+
+// F1 (a)
+#[tokio::test]
+async fn an_unlike_during_a_reload_walks_it_again() {
+    let mut r = rig(120);
+    r.filled().await;
+    let before = r.tracks_requests();
+    r.server.unlike(30);
+    // The head sync is request +1, the reload's pages +2 (offset 0) and +3 (offset 50).
+    let (reached, go) = pause_at(&r.server, before + 3);
+    assert_eq!(r.cache.head_sync(None, true).await, Ok(false));
+    wait(reached).await;
+    // Song 10 was on the reload's first page; unliking it shifts every later page by one.
+    r.server.unlike(10);
+    r.cache.after_set_liked(&uri(10), false).await;
+    go.send(()).unwrap();
+    r.cache.settle().await;
+    let (uris, _) = r.page_all().await;
+    assert_eq!(uris, r.server.uris());
+    assert_eq!(uris.len(), 118);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+}
+
+// F1 (b)
+#[tokio::test]
+async fn a_like_while_a_fill_stopped_walks_the_list_again() {
+    let r = rig(200);
+    *r.server.fail_tracks_request.lock().unwrap() = Some(3);
+    r.p.liked_tracks(0).await.unwrap();
+    r.cache.settle().await;
+    assert!(r.file_uris().is_none());
+    r.server.like(900);
+    r.p.set_liked(&uri(900), true).await.unwrap();
+    r.cache.settle().await;
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+    assert_eq!(r.p.liked(&[uri(900)]).await.unwrap(), [true]);
+}
+
+// F2
+#[tokio::test]
+async fn a_write_before_any_read_edits_the_list_on_disk() {
+    let server = Server::new(100);
+    let dir = dir_with_file(&server, "user-a");
+    let r = rig_with(server, true, dir);
+    r.server.unlike(5);
+    r.p.set_liked(&uri(5), false).await.unwrap();
+    r.cache.settle().await;
+    assert_eq!(r.p.liked(&[uri(5)]).await.unwrap(), [false]);
+    assert!(!r.file_uris().unwrap().contains(&uri(5)));
+    // A like first in a session costs one head sync, not a fill.
+    r.server.like(300);
+    r.p.set_liked(&uri(300), true).await.unwrap();
+    r.cache.settle().await;
+    assert_eq!(r.tracks_requests(), 1);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+}
+
+// F4
+#[tokio::test]
+async fn a_head_sync_keeps_a_capped_list_at_the_cap() {
+    let cap = crate::webapi::LIBRARY_MAX_ROWS;
+    let server = Server::new(cap + 5);
+    let dir = dir_with_file(&server, "user-a");
+    let mut r = rig_with(server, true, dir);
+    r.server.like(20_000);
+    r.server.like(20_001);
+    assert_eq!(r.cache.head_sync(None, true).await, Ok(true));
+    r.cache.settle().await;
+    assert_eq!(r.changes(), 1);
+    let file = r.file_uris().unwrap();
+    assert_eq!(file.len(), cap as usize);
+    assert_eq!(file[..2], [uri(20_001), uri(20_000)]);
+    let mut want = r.server.uris();
+    want.truncate(cap as usize);
+    assert_eq!(file, want);
 }
