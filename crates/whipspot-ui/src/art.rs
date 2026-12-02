@@ -8,8 +8,10 @@
 //! `Plain` is the picture itself, halved while it is far larger than its slot (the toolkit keeps
 //! no mipmaps); `Soft` is the background's blurred, small copy.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Duration;
 
 use lune_ui::image::{Fit, ImageAlign, ImageData, ImageId, ImageStore};
@@ -161,10 +163,71 @@ struct Upload {
     image: Arc<ArtImage>,
 }
 
+/// A `Soft` copy sent to the worker (D17): the blur of a 640 px cover is over ten milliseconds,
+/// too much for the frame that shows a new cover.
+struct Job {
+    url: String,
+    variant: Variant,
+    phys_px: u32,
+    image: Arc<ArtImage>,
+    /// Names this request: a result of an older one for the same copy is dropped.
+    generation: u64,
+}
+
+/// What the worker made of a [`Job`].
+struct Done {
+    url: String,
+    variant: Variant,
+    generation: u64,
+    /// The larger side of the picture it was made from.
+    source: u32,
+    pixels: (u32, u32, Vec<u8>),
+}
+
+/// The worker thread's two ends. Dropping the cache drops `jobs`, which ends the thread.
+struct Worker {
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+}
+
+impl Worker {
+    /// Starts the thread; `None` when it cannot start (the cache then prepares inline).
+    fn start() -> Option<Worker> {
+        let (jobs, queue) = channel::<Job>();
+        let (back, done) = channel::<Done>();
+        std::thread::Builder::new()
+            .name("whipspot-art".into())
+            .spawn(move || {
+                for job in queue {
+                    let pixels = prepare(&job.image, job.variant, job.phys_px);
+                    let done = Done {
+                        url: job.url,
+                        variant: job.variant,
+                        generation: job.generation,
+                        source: job.image.width().max(job.image.height()),
+                        pixels,
+                    };
+                    if back.send(done).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Worker { jobs, done })
+    }
+}
+
 /// The cache. One per window view; the frame calls `note_time` and `get`, the host calls `sync`.
 pub struct ArtCache {
     entries: HashMap<String, Entry>,
     uploads: Vec<Upload>,
+    /// The worker that prepares `Soft` copies, made on first use (`None` inside when its thread
+    /// could not start).
+    worker: OnceCell<Option<Worker>>,
+    /// The copies the worker is preparing (url, variant index) and the generation of the request
+    /// whose result counts.
+    in_flight: HashMap<(String, usize), u64>,
+    generation: u64,
     /// The CPU copies of the last [`KEPT`] current covers, newest last.
     kept: Vec<(String, Arc<ArtImage>)>,
     now: Duration,
@@ -195,6 +258,9 @@ impl ArtCache {
         Self {
             entries: HashMap::new(),
             uploads: Vec::new(),
+            worker: OnceCell::new(),
+            in_flight: HashMap::new(),
+            generation: 0,
             kept: Vec::new(),
             now: Duration::ZERO,
             frame: 0,
@@ -359,14 +425,17 @@ impl ArtCache {
         self.entries.get(url)?.luma
     }
 
-    /// Whether pixels wait for the next [`ArtCache::sync`]: the view asks for another frame.
+    /// Whether pixels wait for the next [`ArtCache::sync`], or the worker is still preparing a
+    /// copy: the view asks for another frame (and only then: an idle cache costs none).
     pub fn has_queued(&self) -> bool {
-        !self.uploads.is_empty()
+        !self.uploads.is_empty() || !self.in_flight.is_empty()
     }
 
-    /// Nothing queued for upload and no URL drawn in the last frame still waiting for the core.
+    /// Nothing queued for upload, nothing in the worker and no URL drawn in the last frame still
+    /// waiting for the core.
     pub fn settled(&self) -> bool {
         self.uploads.is_empty()
+            && self.in_flight.is_empty()
             && !self.entries.values().any(|e| {
                 e.slots.iter().any(|s| match s {
                     Slot::Pending { frame }
@@ -381,67 +450,18 @@ impl ArtCache {
 
     /// Registers what arrived, then releases pictures not drawn for 120 s and, least recently
     /// drawn first, any beyond the budget. Runs before the frame, with the host's store.
+    ///
+    /// A `Soft` copy is prepared by the worker thread, not here (D17): it is sent now and
+    /// registered by the `sync` that finds its result. Everything else is prepared inline.
     pub fn sync(&mut self, store: &mut dyn ImageStore) {
+        self.take_done(store);
         for up in std::mem::take(&mut self.uploads) {
-            let (width, height, rgba) = prepare(&up.image, up.variant, up.phys_px);
-            let bytes = rgba.len();
-            let source = up.image.width().max(up.image.height());
-            let id = ImageId(self.next_id);
-            self.next_id += 1;
-            let registered = store
-                .register(
-                    id,
-                    ImageData {
-                        width,
-                        height,
-                        rgba,
-                    },
-                )
-                .is_ok();
-            let Some(e) = self.entries.get_mut(&up.url) else {
-                if registered {
-                    store.release(id);
-                }
+            if up.variant == Variant::Soft && self.send_to_worker(&up) {
                 continue;
-            };
-            let slot = &mut e.slots[up.variant.index()];
-            match (registered, *slot) {
-                (true, old) => {
-                    // A larger copy replaces the one drawn until now, and does not fade in again.
-                    let mut since = self.now;
-                    if let Slot::Ready {
-                        art, since: first, ..
-                    } = old
-                    {
-                        store.release(art.id);
-                        since = first;
-                    }
-                    *slot = Slot::Ready {
-                        art: Art {
-                            id,
-                            width,
-                            height,
-                            alpha: 1.0,
-                        },
-                        bytes,
-                        drawn: self.now,
-                        since,
-                        source,
-                        upgrade: Upgrade::None,
-                    };
-                }
-                (false, Slot::Ready { .. }) => set_waiting(
-                    slot,
-                    Upgrade::Failed {
-                        until: self.now + FAILED_FOR,
-                    },
-                ),
-                (false, _) => {
-                    *slot = Slot::Failed {
-                        until: self.now + FAILED_FOR,
-                    }
-                }
             }
+            let source = up.image.width().max(up.image.height());
+            let pixels = prepare(&up.image, up.variant, up.phys_px);
+            self.register(store, &up.url, up.variant, source, pixels);
         }
 
         let now = self.now;
@@ -487,6 +507,148 @@ impl ArtCache {
         // An entry nothing holds and nobody asked for lately is forgotten (its accent with it).
         self.entries
             .retain(|_, e| e.holds_gpu() || now.saturating_sub(e.last) < UNDRAWN_FOR);
+    }
+
+    /// [`ArtCache::sync`], then again until the worker has returned everything it was given
+    /// (tests that look at the registered copy of a `Soft` picture; at most 5 s).
+    #[cfg(test)]
+    pub(crate) fn sync_settled(&mut self, store: &mut dyn ImageStore) {
+        self.sync(store);
+        for _ in 0..5000 {
+            if self.in_flight.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            self.sync(store);
+        }
+        panic!("the worker did not return its copies");
+    }
+
+    /// Hands `up` to the worker; whether it took it (it did not when the thread could not start
+    /// or has ended, or the picture is no longer wanted: the caller then prepares inline).
+    fn send_to_worker(&mut self, up: &Upload) -> bool {
+        let Some(worker) = self.worker.get_or_init(Worker::start) else {
+            return false;
+        };
+        self.generation += 1;
+        let job = Job {
+            url: up.url.clone(),
+            variant: up.variant,
+            phys_px: up.phys_px,
+            image: up.image.clone(),
+            generation: self.generation,
+        };
+        if worker.jobs.send(job).is_err() {
+            return false;
+        }
+        // A newer request for the same copy wins: the older one's result is dropped.
+        self.in_flight
+            .insert((up.url.clone(), up.variant.index()), self.generation);
+        true
+    }
+
+    /// Registers the copies the worker has finished. A result whose request was overtaken by a
+    /// newer one, or whose entry is gone, is dropped without touching the store. A worker that
+    /// ended with copies in flight fails them (the entry asks again after [`FAILED_FOR`]).
+    fn take_done(&mut self, store: &mut dyn ImageStore) {
+        let Some(Some(worker)) = self.worker.get() else {
+            return;
+        };
+        let mut finished = Vec::new();
+        let ended = loop {
+            match worker.done.try_recv() {
+                Ok(done) => finished.push(done),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        for done in finished {
+            let key = (done.url.clone(), done.variant.index());
+            if self.in_flight.get(&key) != Some(&done.generation) {
+                continue;
+            }
+            self.in_flight.remove(&key);
+            if self.entries.contains_key(&done.url) {
+                self.register(store, &done.url, done.variant, done.source, done.pixels);
+            }
+        }
+        if ended {
+            let until = self.now + FAILED_FOR;
+            for (url, vi) in std::mem::take(&mut self.in_flight).into_keys() {
+                if let Some(e) = self.entries.get_mut(&url) {
+                    e.slots[vi] = Slot::Failed { until };
+                }
+            }
+        }
+    }
+
+    /// Registers `pixels` (the copy of `url` in `variant`, made from a picture whose larger side
+    /// is `source`) with the store and puts it in its slot.
+    fn register(
+        &mut self,
+        store: &mut dyn ImageStore,
+        url: &str,
+        variant: Variant,
+        source: u32,
+        (width, height, rgba): (u32, u32, Vec<u8>),
+    ) {
+        let bytes = rgba.len();
+        let id = ImageId(self.next_id);
+        self.next_id += 1;
+        let registered = store
+            .register(
+                id,
+                ImageData {
+                    width,
+                    height,
+                    rgba,
+                },
+            )
+            .is_ok();
+        let Some(e) = self.entries.get_mut(url) else {
+            if registered {
+                store.release(id);
+            }
+            return;
+        };
+        let slot = &mut e.slots[variant.index()];
+        match (registered, *slot) {
+            (true, old) => {
+                // A larger copy replaces the one drawn until now, and does not fade in again.
+                let mut since = self.now;
+                if let Slot::Ready {
+                    art, since: first, ..
+                } = old
+                {
+                    store.release(art.id);
+                    since = first;
+                }
+                *slot = Slot::Ready {
+                    art: Art {
+                        id,
+                        width,
+                        height,
+                        alpha: 1.0,
+                    },
+                    bytes,
+                    drawn: self.now,
+                    since,
+                    source,
+                    upgrade: Upgrade::None,
+                };
+            }
+            (false, Slot::Ready { .. }) => set_waiting(
+                slot,
+                Upgrade::Failed {
+                    until: self.now + FAILED_FOR,
+                },
+            ),
+            (false, _) => {
+                *slot = Slot::Failed {
+                    until: self.now + FAILED_FOR,
+                }
+            }
+        }
     }
 }
 
@@ -990,7 +1152,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(pull.asks("u"), 1);
-        cache.sync(&mut store);
+        cache.sync_settled(&mut store);
         frame(&mut cache, 1);
         let plain = cache
             .get(&pull, &r, Variant::Plain, ArtUrgency::Current, 56)
@@ -1200,6 +1362,203 @@ mod tests {
         assert!(wide.iter().all(|&v| v == 50));
     }
 
+    /// A store that keeps the pixels it was given.
+    #[derive(Default)]
+    struct PixelStore {
+        pictures: HashMap<ImageId, ImageData>,
+        released: usize,
+    }
+
+    impl ImageStore for PixelStore {
+        fn register(
+            &mut self,
+            id: ImageId,
+            data: ImageData,
+        ) -> Result<(), lune_ui::image::ImageError> {
+            self.pictures.insert(id, data);
+            Ok(())
+        }
+        fn update(
+            &mut self,
+            _: ImageId,
+            _: (u32, u32),
+            _: &ImageData,
+        ) -> Result<(), lune_ui::image::ImageError> {
+            Err(lune_ui::image::ImageError::UnknownId)
+        }
+        fn release(&mut self, id: ImageId) {
+            if self.pictures.remove(&id).is_some() {
+                self.released += 1;
+            }
+        }
+    }
+
+    /// A varied `side` x `side` picture (nothing uniform enough to blur to itself); `seed` makes
+    /// two of them differ.
+    fn varied(side: u32, seed: u32) -> Arc<ArtImage> {
+        let rgba: Vec<u8> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (i % side, i / side);
+                [
+                    (x * 7 + y + seed) as u8,
+                    (y * 5 + x / 3) as u8,
+                    ((x ^ y) + seed * 3) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        Arc::new(ArtImage::new(side, side, rgba).unwrap())
+    }
+
+    fn soft_ask(cache: &mut ArtCache, pull: &FakePull, url: &str, t: u64) -> Option<Art> {
+        frame(cache, t);
+        cache.get(
+            pull,
+            &image_ref(url),
+            Variant::Soft,
+            ArtUrgency::Current,
+            1000,
+        )
+    }
+
+    #[test]
+    fn d17_a_soft_copy_comes_from_the_worker_and_equals_the_inline_prepare() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        let img = varied(640, 0);
+        pull.then("u", ArtStatus::Ready(img.clone()));
+        let mut store = PixelStore::default();
+        assert!(soft_ask(&mut cache, &pull, "u", 0).is_none());
+        // `sync` hands the copy over and registers nothing: the blur is not on this thread.
+        cache.sync(&mut store);
+        assert!(store.pictures.is_empty(), "nothing prepared inline");
+        assert!(
+            cache.has_queued() && !cache.settled(),
+            "a frame is asked for"
+        );
+        cache.sync_settled(&mut store);
+        assert!(
+            !cache.has_queued() && cache.settled(),
+            "nothing in flight, no frames asked"
+        );
+        let art = soft_ask(&mut cache, &pull, "u", 1).expect("registered");
+        let (w, h, rgba) = prepare(&img, Variant::Soft, 1000);
+        assert_eq!((art.width, art.height), (w, h));
+        let got = &store.pictures[&art.id];
+        assert_eq!((got.width, got.height), (w, h));
+        assert!(
+            got.rgba == rgba,
+            "the registered pixels are the inline prepare's, byte for byte"
+        );
+    }
+
+    #[test]
+    fn d17_a_newer_request_for_the_same_copy_wins_and_the_stale_result_is_not_shown() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        let first = varied(640, 0);
+        let second = varied(640, 9);
+        pull.then("u", ArtStatus::Ready(first));
+        let mut store = PixelStore::default();
+        assert!(soft_ask(&mut cache, &pull, "u", 0).is_none());
+        cache.sync(&mut store);
+        // A second request for the same copy while the first is in flight.
+        cache.uploads.push(Upload {
+            url: "u".into(),
+            variant: Variant::Soft,
+            phys_px: 1000,
+            image: second.clone(),
+        });
+        cache.sync(&mut store);
+        cache.sync_settled(&mut store);
+        assert_eq!(
+            store.pictures.len(),
+            1,
+            "only the newer request's copy is registered"
+        );
+        assert_eq!(store.released, 0);
+        let art = soft_ask(&mut cache, &pull, "u", 1).expect("registered");
+        assert!(store.pictures[&art.id].rgba == prepare(&second, Variant::Soft, 1000).2);
+    }
+
+    #[test]
+    fn d17_a_result_for_an_entry_that_is_gone_registers_nothing() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        pull.then("u", ArtStatus::Ready(varied(640, 0)));
+        let mut store = PixelStore::default();
+        assert!(soft_ask(&mut cache, &pull, "u", 0).is_none());
+        cache.sync(&mut store);
+        cache.entries.remove("u");
+        cache.sync_settled(&mut store);
+        assert!(
+            store.pictures.is_empty() && store.released == 0,
+            "nothing registered, nothing to leak"
+        );
+        assert!(cache.in_flight.is_empty());
+    }
+
+    #[test]
+    fn d17_without_a_worker_the_copy_is_prepared_inline_as_before() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        cache.worker = OnceCell::from(None);
+        let img = varied(640, 0);
+        pull.then("u", ArtStatus::Ready(img.clone()));
+        let mut store = PixelStore::default();
+        assert!(soft_ask(&mut cache, &pull, "u", 0).is_none());
+        cache.sync(&mut store);
+        assert!(!cache.has_queued(), "registered at once");
+        let art = soft_ask(&mut cache, &pull, "u", 1).expect("registered");
+        assert!(store.pictures[&art.id].rgba == prepare(&img, Variant::Soft, 1000).2);
+    }
+
+    #[test]
+    fn d17_a_plain_copy_is_still_prepared_inline() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        pull.then("u", ArtStatus::Ready(varied(300, 0)));
+        let mut store = PixelStore::default();
+        frame(&mut cache, 0);
+        cache.get(
+            &pull,
+            &image_ref("u"),
+            Variant::Plain,
+            ArtUrgency::Visible,
+            72,
+        );
+        cache.sync(&mut store);
+        assert_eq!(store.pictures.len(), 1, "registered by this sync");
+        assert!(cache.worker.get().is_none(), "no thread was started for it");
+    }
+
+    #[test]
+    fn d17_dropping_the_cache_ends_the_thread() {
+        let Worker { jobs, done } = Worker::start().expect("the thread starts");
+        drop(jobs);
+        assert!(matches!(
+            done.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn d17_a_worker_that_ended_fails_what_it_held_and_nothing_waits_for_it() {
+        let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+        // A worker whose thread is gone: jobs are taken by nobody, no result ever comes.
+        let (jobs, _queue) = channel::<Job>();
+        let (back, done) = channel::<Done>();
+        drop(back);
+        cache.worker = OnceCell::from(Some(Worker { jobs, done }));
+        pull.then("u", ArtStatus::Ready(varied(64, 0)));
+        let mut store = PixelStore::default();
+        assert!(soft_ask(&mut cache, &pull, "u", 0).is_none());
+        cache.sync(&mut store);
+        assert!(!cache.in_flight.is_empty());
+        cache.sync(&mut store);
+        assert!(cache.in_flight.is_empty() && cache.settled());
+        assert!(
+            cache.failed("u", Variant::Soft),
+            "the copy is given up on for a while"
+        );
+        assert!(store.pictures.is_empty());
+    }
+
     /// The first-play diagnosis (step 11): what one new 640 px cover costs the UI thread
     /// (accent, luma, both variants as `sync` prepares them). Prints, never asserts. Run with
     /// `cargo test --release -p whipspot-ui -- --ignored --nocapture timing_cover_prepare`.
@@ -1240,6 +1599,32 @@ mod tests {
                 accent + luma + plain_ms + soft_ms,
             ]);
         }
+        // D17: what the UI thread pays for a new current cover through the cache, now that the
+        // soft copy is prepared by the worker: `get` (accent and luma inline) and `sync`.
+        let mut shares: Vec<f64> = Vec::new();
+        for n in 0..7 {
+            let (mut cache, pull) = (ArtCache::new(), FakePull::default());
+            pull.then("u", ArtStatus::Ready(Arc::new(image.clone())));
+            let mut store = FakeImages::new();
+            let t = Instant::now();
+            frame(&mut cache, n);
+            let asked = cache.get(
+                &pull,
+                &image_ref("u"),
+                Variant::Soft,
+                ArtUrgency::Current,
+                SIDE,
+            );
+            cache.sync(&mut store);
+            shares.push(ms(t));
+            std::hint::black_box(asked);
+            cache.sync_settled(&mut store);
+        }
+        shares.sort_by(f64::total_cmp);
+        println!(
+            "cover 640 px soft upload, UI-thread share (get + sync, median of 7): {:.2} ms",
+            shares[shares.len() / 2]
+        );
         let first = rows[0];
         let mut sorted = rows.clone();
         sorted.sort_by(|a, b| a[4].total_cmp(&b[4]));

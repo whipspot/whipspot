@@ -509,7 +509,7 @@ mod tests {
         ms: u64,
     ) -> Option<Art> {
         let now = Duration::from_millis(ms);
-        art.sync(store);
+        art.sync_settled(store);
         art.note_time(now);
         bg.update(art, pull, Some(&images(url)), now)
     }
