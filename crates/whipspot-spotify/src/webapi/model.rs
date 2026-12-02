@@ -385,6 +385,8 @@ pub struct StampedPlaylistPage {
     pub skipped: u32,
     pub next_offset: Option<u32>,
     pub total: Option<u32>,
+    /// The row cap stopped the list here.
+    pub truncated: bool,
 }
 
 /// Parse `/me/playlists` keeping each playlist's `snapshot_id`: the fingerprint's own reading of
@@ -422,7 +424,7 @@ fn playlist_page_stamped(
         entries,
         next_offset,
         total,
-        ..
+        truncated,
     } = page_frame(page, offset, cap)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
@@ -455,6 +457,7 @@ fn playlist_page_stamped(
         skipped,
         next_offset,
         total,
+        truncated,
     })
 }
 
@@ -680,15 +683,26 @@ pub fn parse_popular(resp: &Value, artist_uri: &str) -> Result<Vec<Track>, Unexp
         .collect())
 }
 
-/// What a look at the user's library compares: the playlists' version stamps and the liked
-/// songs' total and newest `added_at`. Opaque strings, kept only to be compared (never shown).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a look at the user's library compares: the playlists' version stamps and rows, the liked
+/// songs' total and newest `added_at`, and the saved albums' the same. Opaque strings, kept only
+/// to be compared (never shown); the rows also replace the library cache's playlists list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fingerprint {
     /// `(playlist id, snapshot_id)`, sorted by id; an entry with a bad id is left out.
     pub playlists: Vec<PlaylistStamp>,
+    /// The playlists as [`parse_playlist_page_stamped`] reads them, in Spotify's order (P3 of
+    /// liked-cache: a rename or a new cover keeps the snapshot but changes the row).
+    pub playlist_rows: Vec<(Playlist, Option<String>)>,
+    /// Spotify's total of the playlists list (its last page's, else rows plus skipped entries).
+    pub playlists_total: u32,
+    /// The pages reached the end of the list (not stopped by the page bound or the row cap).
+    pub playlists_complete: bool,
     pub liked_total: u32,
     /// The `added_at` of the newest liked song; `None` when there is none.
     pub liked_newest: Option<String>,
+    /// The saved albums' total and the newest one's `added_at` (`/me/albums?limit=1`).
+    pub albums_total: u32,
+    pub albums_newest: Option<String>,
 }
 
 /// `(playlist id, snapshot_id)`.
@@ -728,7 +742,8 @@ pub fn parse_playlist_stamps(
     Ok((stamps, next_offset))
 }
 
-/// `/me/tracks?limit=1`: the liked total (required) and the newest entry's `added_at`.
+/// `/me/tracks?limit=1`: the liked total (required) and the newest entry's `added_at`. The same
+/// reading serves `/me/albums?limit=1` (its entries carry `added_at` too).
 pub fn parse_liked_stamp(page: &Value) -> Result<(u32, Option<String>), UnexpectedShape> {
     let items = page
         .get("items")

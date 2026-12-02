@@ -326,12 +326,18 @@ impl WebApi {
             .map_err(|UnexpectedShape| Error::UnexpectedShape)
     }
 
-    /// What a look at the library compares ([`Fingerprint`]): every playlist's id and
-    /// `snapshot_id` (at most [`FINGERPRINT_MAX_PAGES`] pages) and the liked songs' total and
-    /// newest `added_at` (one item). Each request goes through the gate and the body cap like
+    /// What a look at the library compares ([`Fingerprint`]): every playlist's row and
+    /// `snapshot_id` (at most [`FINGERPRINT_MAX_PAGES`] pages; needs [`WebApi::me`], cached for the
+    /// session), then the liked songs' and the saved albums' total and newest `added_at` (one item
+    /// each), in that order. Each request goes through the gate, the pacer and the body cap like
     /// any other; a failure of any of them fails the whole call.
     pub async fn fingerprint(&self) -> Result<Fingerprint, Error> {
-        let mut playlists = Vec::new();
+        let me = self.me().await?;
+        let shape = |UnexpectedShape| Error::UnexpectedShape;
+        let mut rows = Vec::new();
+        let mut skipped = 0u32;
+        let mut total = None;
+        let mut complete = false;
         let mut offset = 0;
         for _ in 0..FINGERPRINT_MAX_PAGES {
             let v = self
@@ -340,24 +346,46 @@ impl WebApi {
                     Forbidden::AccessDenied,
                 )
                 .await?;
-            let (stamps, next) = model::parse_playlist_stamps(&v, offset)
-                .map_err(|UnexpectedShape| Error::UnexpectedShape)?;
-            playlists.extend(stamps);
-            match next {
+            let p = model::parse_playlist_page_stamped(&v, offset, &me).map_err(shape)?;
+            rows.extend(p.items);
+            skipped = skipped.saturating_add(p.skipped);
+            total = p.total;
+            match p.next_offset {
                 Some(n) => offset = n,
-                None => break,
+                None => {
+                    complete = !p.truncated;
+                    break;
+                }
             }
         }
+        // The stamps are the rows' own: a missing or empty `snapshot_id` reads as "".
+        let mut playlists: Vec<_> = rows
+            .iter()
+            .map(|(p, snap)| (p.id.clone(), snap.clone().unwrap_or_default()))
+            .collect();
         playlists.sort();
+        let playlists_total = total.unwrap_or(
+            u32::try_from(rows.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(skipped),
+        );
         let v = self
             .get("/me/tracks?limit=1", Forbidden::AccessDenied)
             .await?;
-        let (liked_total, liked_newest) =
-            model::parse_liked_stamp(&v).map_err(|UnexpectedShape| Error::UnexpectedShape)?;
+        let (liked_total, liked_newest) = model::parse_liked_stamp(&v).map_err(shape)?;
+        let v = self
+            .get("/me/albums?limit=1", Forbidden::AccessDenied)
+            .await?;
+        let (albums_total, albums_newest) = model::parse_liked_stamp(&v).map_err(shape)?;
         Ok(Fingerprint {
             playlists,
+            playlist_rows: rows,
+            playlists_total,
+            playlists_complete: complete,
             liked_total,
             liked_newest,
+            albums_total,
+            albums_newest,
         })
     }
 

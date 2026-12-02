@@ -52,6 +52,8 @@ struct Server {
     list_tracks: AtomicU32,
     /// The next request whose path starts with this answers 500.
     fail_once: Mutex<Option<String>>,
+    /// Playlist names by id ("PL" when not here).
+    names: Mutex<std::collections::HashMap<String, String>>,
 }
 
 struct Pause {
@@ -74,6 +76,7 @@ impl Server {
             albums: Mutex::new(Vec::new()),
             list_tracks: AtomicU32::new(3),
             fail_once: Mutex::new(None),
+            names: Mutex::new(Default::default()),
         })
     }
 
@@ -121,7 +124,9 @@ impl Server {
                 .unwrap()
                 .iter()
                 .map(|(i, snap)| {
-                    json!({ "id": i, "name": "PL", "snapshot_id": snap,
+                    let name = self.names.lock().unwrap().get(i).cloned();
+                    let name = name.unwrap_or_else(|| "PL".to_owned());
+                    json!({ "id": i, "name": name, "snapshot_id": snap,
                         "owner": { "id": "user-a" }, "collaborative": false,
                         "tracks": { "total": self.list_tracks.load(SeqCst) } })
                 })
@@ -1162,4 +1167,244 @@ async fn the_other_lists_follow_the_login_and_the_account() {
     assert!(!r.folder().join("albums.json").exists());
     assert!(!r.folder().join("playlists.json").exists());
     assert_eq!(r.changes(), 1);
+}
+
+// ---------------------------------------------------------------- the watch's reconcile (step 4)
+
+/// A folder with a complete Liked file of the server's list and the given entries (`user-a`).
+fn dir_with_liked(server: &Server, entries: Vec<(Key, Entry)>) -> tempfile::TempDir {
+    let dir = dir_with_file(server, "user-a");
+    let store = Store::new(dir.path().join("spotify-library"));
+    for (k, e) in entries {
+        assert!(store.save(&k, &e), "{k:?}");
+    }
+    dir
+}
+
+/// The server's lists of `server_with_lists`, over `n` liked songs.
+fn server_with(n: u32) -> Arc<Server> {
+    let s = Server::new(n);
+    *s.playlists.lock().unwrap() = vec![(PL1.to_owned(), "snap-1".to_owned())];
+    *s.albums.lock().unwrap() = vec![(AL1.to_owned(), "at-1".to_owned())];
+    s
+}
+
+/// Entries equal to `server_with`'s lists.
+fn matching_lists() -> Vec<(Key, Entry)> {
+    vec![
+        (
+            Key::Playlists,
+            entry("user-a", None, 1, 1, playlists_rows(&[(PL1, "snap-1")])),
+        ),
+        (
+            Key::Albums,
+            entry("user-a", Some("at-1"), 1, 1, albums_rows(&[(AL1, "at-1")])),
+        ),
+    ]
+}
+
+impl Rig {
+    /// One library check (the timer's or a hint's), and the events it sent at once.
+    async fn check(&mut self) -> usize {
+        self.p.watch.check_now().await;
+        self.changes()
+    }
+}
+
+#[tokio::test]
+async fn a_check_whose_liked_stamp_differs_head_syncs_then_sends_one_event() {
+    let server = Server::new(100);
+    let dir = dir_with_liked(&server, vec![]);
+    let mut r = rig_with(server, true, dir);
+    r.server.like(500);
+    r.server.like(501);
+    // The first check after a start acts on what differs from the files.
+    assert_eq!(r.check().await, 1);
+    r.cache.settle().await;
+    assert_eq!(r.changes(), 0);
+    // The fingerprint's one liked request and one head-sync page.
+    assert_eq!(r.requests(" /me/tracks?limit=1 "), 1);
+    assert_eq!(r.requests(" /me/tracks?limit=50"), 1);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+    let page = r.p.liked_tracks(0).await.unwrap();
+    assert_eq!(page.items[0].uri, uri(501));
+    assert_eq!(page.total, Some(102));
+    // Agreeing now: the next check syncs nothing.
+    assert_eq!(r.check().await, 0);
+    r.cache.settle().await;
+    assert_eq!(r.requests(" /me/tracks?limit=50"), 1);
+}
+
+#[tokio::test]
+async fn a_first_check_with_equal_stamps_asks_only_the_fingerprint_in_order() {
+    let server = server_with(10);
+    let dir = dir_with_liked(&server, matching_lists());
+    let mut r = rig_with(server, true, dir);
+    assert_eq!(r.check().await, 0);
+    r.cache.settle().await;
+    assert_eq!(r.changes(), 0);
+    assert_eq!(
+        r.mock.lines(),
+        [
+            "GET /me HTTP/1.1",
+            "GET /me/playlists?limit=50&offset=0 HTTP/1.1",
+            "GET /me/tracks?limit=1 HTTP/1.1",
+            "GET /me/albums?limit=1 HTTP/1.1",
+        ]
+    );
+    // The lists still serve from the files.
+    r.p.playlists(0).await.unwrap();
+    r.p.albums(0).await.unwrap();
+    r.p.liked_tracks(0).await.unwrap();
+    r.cache.settle().await;
+    assert_eq!(r.mock.lines().len(), 4);
+}
+
+#[tokio::test]
+async fn a_renamed_playlist_with_the_same_snapshot_replaces_the_playlists_list() {
+    let server = server_with(10);
+    let tracks = (
+        Key::Playlist(PL1.to_owned()),
+        entry("user-a", Some("snap-1"), 3, 1, songs(3)),
+    );
+    let mut lists = matching_lists();
+    lists.push(tracks);
+    let dir = dir_with_liked(&server, lists);
+    let mut r = rig_with(server, true, dir);
+    r.server
+        .names
+        .lock()
+        .unwrap()
+        .insert(PL1.to_owned(), "Renamed".to_owned());
+    assert_eq!(r.check().await, 1);
+    r.cache.settle().await;
+    let e = r.stored(&Key::Playlists).unwrap();
+    match &e.rows {
+        Rows::Playlists(p) => {
+            assert_eq!(p.len(), 1);
+            assert_eq!(p[0].playlist.name, "Renamed");
+        }
+        _ => panic!("not playlists"),
+    }
+    // No request beyond the fingerprint; the playlist's tracks keep their entry.
+    assert_eq!(r.mock.lines().len(), 4);
+    assert!(r.stored(&Key::Playlist(PL1.to_owned())).is_some());
+    let pl = r.p.playlists(0).await.unwrap();
+    assert_eq!(pl.items[0].name, "Renamed");
+    assert_eq!(r.requests("/me/playlists?limit=50"), 1);
+    // The same again is no change.
+    assert_eq!(r.check().await, 0);
+}
+
+#[tokio::test]
+async fn a_changed_snapshot_drops_only_that_playlists_tracks() {
+    let server = server_with(10);
+    *server.playlists.lock().unwrap() = vec![
+        (PL1.to_owned(), "snap-1".to_owned()),
+        (PL2.to_owned(), "snap-9".to_owned()),
+    ];
+    let mut lists = matching_lists();
+    lists[0] = (
+        Key::Playlists,
+        entry(
+            "user-a",
+            None,
+            2,
+            1,
+            playlists_rows(&[(PL1, "snap-1"), (PL2, "snap-2")]),
+        ),
+    );
+    lists.push((
+        Key::Playlist(PL1.to_owned()),
+        entry("user-a", Some("snap-1"), 3, 1, songs(3)),
+    ));
+    lists.push((
+        Key::Playlist(PL2.to_owned()),
+        entry("user-a", Some("snap-2"), 3, 1, songs(3)),
+    ));
+    let dir = dir_with_liked(&server, lists);
+    let mut r = rig_with(server, true, dir);
+    // A track list read before the check is in memory too.
+    assert_eq!(r.p.playlist_items(PL2, 0).await.unwrap().items.len(), 3);
+    assert_eq!(r.check().await, 1);
+    r.cache.settle().await;
+    assert!(r.stored(&Key::Playlist(PL2.to_owned())).is_none());
+    assert!(r.stored(&Key::Playlist(PL1.to_owned())).is_some());
+    assert_eq!(r.requests("/playlists/"), 0);
+    r.p.playlist_items(PL1, 0).await.unwrap();
+    assert_eq!(r.requests("/playlists/"), 0);
+    r.p.playlist_items(PL2, 0).await.unwrap();
+    assert_eq!(r.requests("/playlists/"), 1);
+}
+
+#[tokio::test]
+async fn a_failed_albums_reload_keeps_the_old_list_and_the_next_check_retries() {
+    let server = server_with(10);
+    *server.albums.lock().unwrap() = vec![
+        (AL2.to_owned(), "at-2".to_owned()),
+        (AL1.to_owned(), "at-1".to_owned()),
+    ];
+    let dir = dir_with_liked(&server, matching_lists());
+    let mut r = rig_with(server, true, dir);
+    *r.server.fail_once.lock().unwrap() = Some("/me/albums?limit=50".to_owned());
+    assert_eq!(r.check().await, 0);
+    r.cache.settle().await;
+    let ids = |r: &Rig| match r.stored(&Key::Albums).unwrap().rows {
+        Rows::Albums(a) => a.into_iter().map(|a| a.album.id).collect::<Vec<_>>(),
+        _ => panic!("not albums"),
+    };
+    assert_eq!(ids(&r), [AL1]);
+    assert_eq!(r.p.albums(0).await.unwrap().items.len(), 1);
+    // The same fingerprint again: the cache's stamp still differs, so it retries.
+    assert_eq!(r.check().await, 1);
+    r.cache.settle().await;
+    assert_eq!(ids(&r), [AL2, AL1]);
+    assert_eq!(r.p.albums(0).await.unwrap().items.len(), 2);
+    assert_eq!(r.requests("/me/albums?limit=50"), 2);
+    // Agreeing now.
+    assert_eq!(r.check().await, 0);
+    assert_eq!(r.requests("/me/albums?limit=50"), 2);
+}
+
+#[tokio::test]
+async fn a_reload_the_check_starts_sends_its_own_event_when_it_installs() {
+    let server = server_with(100);
+    let dir = dir_with_liked(&server, matching_lists());
+    let mut r = rig_with(server, true, dir);
+    assert_eq!(r.check().await, 0);
+    // An unlike elsewhere: the head sync cannot explain the count, a full reload follows.
+    r.server.unlike(5);
+    assert_eq!(r.check().await, 1);
+    // The old rows serve until the reload installs.
+    r.cache.settle().await;
+    assert_eq!(r.changes(), 1);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+    assert_eq!(r.p.liked_tracks(0).await.unwrap().total, Some(99));
+}
+
+#[tokio::test]
+async fn a_check_in_flight_across_a_clear_changes_nothing() {
+    for reset_watch in [true, false] {
+        let server = Server::new(100);
+        let dir = dir_with_liked(&server, vec![]);
+        let mut r = rig_with(server, true, dir);
+        r.server.like(500);
+        // The fingerprint's liked request is the first `/me/tracks` one.
+        let (reached, go) = pause_at(&r.server, 1);
+        let watch = r.p.watch.clone();
+        let task = tokio::spawn(async move { watch.check_now().await });
+        wait(reached).await;
+        // A login change (the watch reset too) or a lost login (the cache alone).
+        r.cache.clear().await;
+        if reset_watch {
+            r.p.watch.reset();
+        }
+        go.send(()).unwrap();
+        task.await.unwrap();
+        r.cache.settle().await;
+        assert_eq!(r.changes(), 0, "reset_watch {reset_watch}");
+        assert_eq!(r.requests(" /me/tracks?limit=50"), 0);
+        assert!(r.file_uris().is_none());
+        assert!(r.stored(&Key::Playlists).is_none());
+    }
 }

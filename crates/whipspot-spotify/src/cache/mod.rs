@@ -37,7 +37,9 @@ use crate::auth_manager::WebTokens;
 use crate::provider::ID;
 use crate::uri::{album_uri_id, is_spotify_id};
 use crate::webapi::model::{StampedAlbumPage, StampedPlaylistPage};
-use crate::webapi::{AlbumPage, Error, LIBRARY_MAX_ROWS, PlaylistPage, TrackPage, WebApi};
+use crate::webapi::{
+    AlbumPage, Error, Fingerprint, LIBRARY_MAX_ROWS, PlaylistPage, TrackPage, WebApi,
+};
 use store::{AlbumRow, Entry, Key, PlaylistRow, Rows, Store, TrackRow};
 
 /// Rows a page served from the cache carries (the UI appends any page size).
@@ -432,7 +434,8 @@ impl LibraryCache {
         *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = c;
     }
 
-    fn generation(&self) -> u64 {
+    /// The current generation (a watch check reads it before its fingerprint).
+    pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
@@ -550,6 +553,16 @@ impl LibraryCache {
     /// nothing to compare), `None` when it failed or differed (then everything was cleared and
     /// one `LibraryChanged` sent).
     async fn account_check(&self, g0: u64) -> Option<String> {
+        let (id, cleared) = self.account_match(g0).await;
+        if cleared {
+            self.changed();
+        }
+        id
+    }
+
+    /// [`LibraryCache::account_check`] without the event: the flag says everything was cleared
+    /// because the lists belong to another account.
+    async fn account_match(&self, g0: u64) -> (Option<String>, bool) {
         let _one = self.account_lock.lock().await;
         match self.api.me().await {
             Ok(id) => {
@@ -560,14 +573,13 @@ impl LibraryCache {
                 if differs {
                     log::warn!("spotify cache: the lists belong to another account, cleared");
                     self.clear().await;
-                    self.changed();
-                    return None;
+                    return (None, true);
                 }
-                Some(id)
+                (Some(id), false)
             }
             Err(e) => {
                 self.on_error(&e).await;
-                None
+                (None, false)
             }
         }
     }
@@ -933,6 +945,209 @@ impl LibraryCache {
             ls.reset_prefix();
         }
         self.remove_file(&Key::Albums).await;
+    }
+
+    // The watch's reconcile (step 4 of liked-cache): each check's fingerprint is compared with
+    // the lists in the cache, list by list, before the watch decides whether to send its one
+    // `LibraryChanged`. Every part is on its own: one that fails keeps its entry, and the next
+    // check, comparing again, retries it.
+
+    /// Brings the cache in line with `fp`, read in generation `g0`; a clear since then makes it do
+    /// nothing. Sends no `LibraryChanged` for what it changes before it returns (a full reload it
+    /// starts in the background sends its own when it installs). True when a list changed now.
+    pub(crate) async fn reconcile(self: &Arc<Self>, g0: u64, fp: &Fingerprint) -> bool {
+        if self.generation() != g0 || !self.login_ok().await {
+            return false;
+        }
+        // `me()` is the fingerprint's own, cached: no request.
+        let (account, cleared) = self.account_match(g0).await;
+        if cleared {
+            // Another account's lists were wiped: the UI reloads them.
+            return true;
+        }
+        let Some(account) = account else {
+            return false;
+        };
+        let mut changed = self.reconcile_playlists(g0, fp, &account).await;
+        changed |= self
+            .reconcile_liked(g0, (fp.liked_total, fp.liked_newest.clone()), true)
+            .await;
+        changed |= self.reconcile_albums(g0, fp, &account).await;
+        changed && self.generation() == g0
+    }
+
+    /// The playlists entry against the fingerprint's rows (no request): replaced when a row
+    /// differs (a complete fingerprint), dropped when the rows it has differ from the entry's
+    /// first ones (a fingerprint stopped by its page bound). A playlist whose snapshot changed or
+    /// that left the list loses its tracks entry, in memory and on disk.
+    async fn reconcile_playlists(
+        self: &Arc<Self>,
+        g0: u64,
+        fp: &Fingerprint,
+        account: &str,
+    ) -> bool {
+        self.load_list(&Key::Playlists).await;
+        let fresh: Vec<PlaylistRow> = fp
+            .playlist_rows
+            .iter()
+            .map(|(playlist, snapshot)| PlaylistRow {
+                playlist: playlist.clone(),
+                snapshot: snapshot.clone(),
+            })
+            .collect();
+        let now = self.now();
+        let (replaced, dropped, stale) = {
+            let mut st = self.lock();
+            if self.generation() != g0 {
+                return false;
+            }
+            let old: Option<Vec<PlaylistRow>> = match st.playlists.entry.as_deref().map(|e| &e.rows)
+            {
+                Some(Rows::Playlists(r)) => Some(r.clone()),
+                _ => None,
+            };
+            let same = match &old {
+                Some(o) if fp.playlists_complete => *o == fresh,
+                Some(o) => o.len() >= fresh.len() && o[..fresh.len()] == fresh[..],
+                // Nothing to compare: a complete fingerprint makes the entry, free.
+                None => !fp.playlists_complete,
+            };
+            if same {
+                return false;
+            }
+            let ls = &mut st.playlists;
+            let dropped = !fp.playlists_complete;
+            ls.entry = (!dropped).then(|| {
+                Arc::new(Entry {
+                    account: account.to_owned(),
+                    stamp: None,
+                    total: fp.playlists_total,
+                    fetched_at: now,
+                    rows: Rows::Playlists(fresh),
+                })
+            });
+            ls.from_disk = false;
+            ls.loaded = true;
+            ls.reset_prefix();
+            // Every playlist whose tracks entry is no longer valid: in the old entry or in memory,
+            // with a snapshot other than the new entry's (none when it is gone or was dropped).
+            let mut stale: Vec<String> = old
+                .iter()
+                .flatten()
+                .map(|r| r.playlist.id.clone())
+                .chain(st.playlist_tracks.keys().cloned())
+                .collect();
+            stale.sort();
+            stale.dedup();
+            stale.retain(|id| {
+                let cur = current_stamp(&st, &Key::Playlist(id.clone())).flatten();
+                let had = old
+                    .iter()
+                    .flatten()
+                    .find(|r| r.playlist.id == *id)
+                    .and_then(|r| r.snapshot.clone());
+                let mem = st
+                    .playlist_tracks
+                    .get(id)
+                    .and_then(|l| l.entry.as_ref())
+                    .map(|e| e.stamp.clone());
+                cur.is_none() || cur != had || mem.is_some_and(|m| m != cur)
+            });
+            for id in &stale {
+                if let Some(l) = st.playlist_tracks.get_mut(id) {
+                    l.entry = None;
+                    l.from_disk = false;
+                    l.reset_prefix();
+                }
+            }
+            (old.is_some(), dropped, stale)
+        };
+        log::info!(
+            "spotify cache: playlists list {} from the library check ({} track lists dropped)",
+            if dropped { "dropped" } else { "replaced" },
+            stale.len()
+        );
+        let (store, disk) = (self.store.clone(), self.disk.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _d = disk.lock().unwrap_or_else(|e| e.into_inner());
+            if dropped {
+                store.remove(&Key::Playlists);
+            }
+            for id in stale {
+                store.remove(&Key::Playlist(id));
+            }
+        })
+        .await;
+        if !dropped {
+            self.persist(Key::Playlists, g0);
+        }
+        replaced
+    }
+
+    /// Saved albums against the fingerprint's stamp: when a complete entry's (total, newest
+    /// `added_at`) differs, the whole list is walked again, paced, and replaces it. A failed walk
+    /// keeps the old entry; an in-app save or removal during the walk (which drops the entry)
+    /// discards it. True when the rows changed.
+    async fn reconcile_albums(self: &Arc<Self>, g0: u64, fp: &Fingerprint, account: &str) -> bool {
+        self.load_list(&Key::Albums).await;
+        let (epoch, old_rows) = {
+            let st = self.lock();
+            if self.generation() != g0 {
+                return false;
+            }
+            let Some(e) = &st.albums.entry else {
+                // No complete list: the UI's paging fills it.
+                return false;
+            };
+            if e.total == fp.albums_total && e.stamp == fp.albums_newest {
+                return false;
+            }
+            (st.albums.prefix_epoch, e.rows.clone())
+        };
+        let mut walk = ListState::default();
+        let mut offset = 0;
+        loop {
+            if offset > 0 {
+                self.api.bulk_pause().await;
+            }
+            if self.generation() != g0 {
+                return false;
+            }
+            let page = match self.fetch_page(&Key::Albums, offset).await {
+                Ok(p) => p,
+                Err(e) => {
+                    log::info!("spotify cache: saved albums reload stopped ({})", e.kind());
+                    return false;
+                }
+            };
+            let next = page.next_offset;
+            walk.prefix.push((offset, page));
+            match next {
+                Some(n) if n > offset => offset = n,
+                _ => break,
+            }
+        }
+        let entry = entry_from_prefix(&Key::Albums, &walk, account.to_owned(), self.now());
+        let changed = entry.rows != old_rows;
+        {
+            let mut st = self.lock();
+            if self.generation() != g0 {
+                return false;
+            }
+            let ls = &mut st.albums;
+            if ls.prefix_epoch != epoch || ls.entry.is_none() {
+                return false;
+            }
+            log::info!(
+                "spotify cache: saved albums reloaded from network ({} rows)",
+                rows_len(&entry.rows)
+            );
+            ls.entry = Some(Arc::new(entry));
+            ls.from_disk = false;
+            ls.reset_prefix();
+        }
+        self.persist(Key::Albums, g0);
+        changed
     }
 
     /// Waits for every background task (tests).

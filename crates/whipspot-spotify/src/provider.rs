@@ -172,12 +172,15 @@ impl SpotifyProvider {
     /// `<cache_dir>/spotify-library` (D1 of liked-cache), per account. Touches nothing until the
     /// first library call.
     pub fn with_library_cache(mut self, cache_dir: &std::path::Path) -> Self {
-        self.cache = Some(LibraryCache::new(
+        let cache = LibraryCache::new(
             cache_dir.join("spotify-library"),
             self.api.clone(),
             self.auth.web(),
             self.events.clone(),
-        ));
+        );
+        // Each library check reconciles it (step 4 of liked-cache).
+        self.watch.set_cache(cache.clone());
+        self.cache = Some(cache);
         self
     }
 
@@ -269,6 +272,8 @@ impl SpotifyProvider {
     /// The provider over a given Web API client (tests); call before
     /// [`SpotifyProvider::with_library_cache`].
     pub(crate) fn with_api(mut self, api: Arc<WebApi>) -> Self {
+        // The library watch reads its fingerprints from the same client.
+        self.watch = LibraryWatch::new(api.clone(), self.events.clone());
         self.api = api;
         self
     }
@@ -1098,6 +1103,7 @@ mod tests {
             playlists: vec![],
             liked_total: total,
             liked_newest: None,
+            ..crate::webapi::Fingerprint::default()
         }
     }
 

@@ -1289,12 +1289,26 @@ fn liked_stamp(total: u32, newest: Option<&str>) -> serde_json::Value {
     json!({"items": items, "total": total, "next": null})
 }
 
+fn me_ok() -> Canned {
+    ok(json!({"id": "me"}))
+}
+
+fn album_stamp(total: u32, newest: Option<&str>) -> serde_json::Value {
+    let items: Vec<_> = newest
+        .map(|t| json!({"added_at": t, "album": {"id": A, "name": "Al"}}))
+        .into_iter()
+        .collect();
+    json!({"items": items, "total": total, "next": null})
+}
+
 #[tokio::test]
 async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() {
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[(B, "snap-b")], json!("https://x/next"))),
         ok(playlist_stamps(&[(A, "snap-a")], json!(null))),
         ok(liked_stamp(7, Some("2026-03-04T05:06:07Z"))),
+        ok(album_stamp(4, Some("2025-01-02T03:04:05Z"))),
     ]);
     let fp = r.api.fingerprint().await.unwrap();
     // Sorted by id, whatever the order Spotify answered in.
@@ -1305,14 +1319,29 @@ async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() 
     want.sort();
     assert_eq!(fp.playlists, want);
     assert!(fp.playlists[0].0 < fp.playlists[1].0);
+    // The rows as the playlists page reads them, in Spotify's order, with their snapshots.
+    let rows: Vec<_> = fp
+        .playlist_rows
+        .iter()
+        .map(|(p, s)| (p.id.as_str(), p.name.as_str(), s.as_deref()))
+        .collect();
+    assert_eq!(rows, [(B, "P", Some("snap-b")), (A, "P", Some("snap-a"))]);
+    assert_eq!(fp.playlist_rows[0].0.readable, Readable::Readable);
+    assert!(fp.playlists_complete);
+    assert_eq!(fp.playlists_total, 3);
     assert_eq!(fp.liked_total, 7);
     assert_eq!(fp.liked_newest.as_deref(), Some("2026-03-04T05:06:07Z"));
+    assert_eq!(fp.albums_total, 4);
+    assert_eq!(fp.albums_newest.as_deref(), Some("2025-01-02T03:04:05Z"));
+    // The user first (once per session), then the playlist pages, the liked songs, the albums.
     assert_eq!(
         r.mock.lines(),
         [
+            "GET /me HTTP/1.1",
             "GET /me/playlists?limit=50&offset=0 HTTP/1.1",
             "GET /me/playlists?limit=50&offset=1 HTTP/1.1",
             "GET /me/tracks?limit=1 HTTP/1.1",
+            "GET /me/albums?limit=1 HTTP/1.1",
         ]
     );
     // The bearer goes in the header only, as everywhere.
@@ -1322,46 +1351,81 @@ async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() 
 }
 
 #[tokio::test]
+async fn a_rename_with_the_same_snapshot_changes_the_fingerprint() {
+    let page = |name: &str| {
+        json!({"items": [{"id": A, "name": name, "snapshot_id": "s", "owner": {"id": "me"}}],
+               "total": 1, "next": null})
+    };
+    let script = |name: &str| {
+        vec![
+            me_ok(),
+            ok(page(name)),
+            ok(liked_stamp(0, None)),
+            ok(album_stamp(0, None)),
+        ]
+    };
+    let one = rig(script("Old")).api.fingerprint().await.unwrap();
+    let two = rig(script("New")).api.fingerprint().await.unwrap();
+    assert_eq!(one.playlists, two.playlists);
+    assert_ne!(one, two);
+}
+
+#[tokio::test]
 async fn fingerprint_with_no_liked_song_has_no_newest() {
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[], json!(null))),
         ok(liked_stamp(0, None)),
+        ok(album_stamp(0, None)),
     ]);
     let fp = r.api.fingerprint().await.unwrap();
     assert_eq!(fp.liked_total, 0);
     assert_eq!(fp.liked_newest, None);
+    assert_eq!((fp.albums_total, fp.albums_newest), (0, None));
 }
 
 #[tokio::test]
 async fn fingerprint_reads_at_most_twenty_playlist_pages() {
-    let mut script: Vec<Canned> = (0..25)
-        .map(|_| ok(playlist_stamps(&[(A, "s")], json!("https://x/next"))))
-        .collect();
+    let mut script: Vec<Canned> = vec![me_ok()];
+    script.extend((0..20).map(|_| ok(playlist_stamps(&[(A, "s")], json!("https://x/next")))));
     script.push(ok(liked_stamp(1, Some("t"))));
+    script.push(ok(album_stamp(0, None)));
     let r = rig(script);
-    // Twenty playlist pages, then the liked request, though the 20th still had a next page.
+    // Twenty playlist pages, then the liked request, though the 20th still had a next page;
+    // the list is marked as not complete.
     let fp = r.api.fingerprint().await.unwrap();
     assert_eq!(fp.playlists.len(), 20);
-    assert_eq!(fp.liked_newest, None);
-    assert_eq!(
-        r.mock.lines().last().unwrap(),
-        "GET /me/tracks?limit=1 HTTP/1.1"
-    );
-    assert_eq!(r.mock.count(), 21);
+    assert_eq!(fp.playlist_rows.len(), 20);
+    assert!(!fp.playlists_complete);
+    assert_eq!(fp.liked_newest.as_deref(), Some("t"));
+    let lines = r.mock.lines();
+    assert_eq!(lines.len(), 23);
+    assert_eq!(lines[21], "GET /me/tracks?limit=1 HTTP/1.1");
+    assert_eq!(lines[22], "GET /me/albums?limit=1 HTTP/1.1");
 }
 
 #[tokio::test]
 async fn fingerprint_failures_are_the_usual_errors_and_stop_at_once() {
     // Not a page.
-    let r = rig(vec![ok(json!({"nope": 1}))]);
+    let r = rig(vec![me_ok(), ok(json!({"nope": 1}))]);
     assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
-    assert_eq!(r.mock.count(), 1);
+    assert_eq!(r.mock.count(), 2);
     // The liked total is required.
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[], json!(null))),
         ok(json!({"items": []})),
     ]);
     assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
+    // The albums total too.
+    let r = rig(vec![
+        me_ok(),
+        ok(playlist_stamps(&[], json!(null))),
+        ok(liked_stamp(0, None)),
+        ok(json!({"items": []})),
+    ]);
+    assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
+    assert_eq!(r.mock.count(), 4);
     // A 429 closes the gate for the later calls, as for every request.
     let r = rig(vec![too_many(Some("30"))]);
     assert_eq!(

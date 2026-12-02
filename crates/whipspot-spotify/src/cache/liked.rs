@@ -661,14 +661,23 @@ impl LibraryCache {
         }
     }
 
-    /// The step-4 reconcile of Liked against a fingerprint's stamp: nothing when they agree, else
-    /// a head sync. `quiet`: the caller sends the one `LibraryChanged`. True when rows changed.
-    #[allow(dead_code)] // called by the watch's reconcile (step 4 of liked-cache)
-    pub(crate) async fn reconcile_liked(self: &Arc<Self>, want: LikedStamp, quiet: bool) -> bool {
+    /// The step-4 reconcile of Liked against a fingerprint's stamp, in generation `g0` (the one
+    /// the fingerprint was read in): nothing when they agree, else a head sync; without a complete
+    /// list, the fill (continuing any prefix) unless one runs. `quiet`: the caller sends the one
+    /// `LibraryChanged`. True when rows changed.
+    pub(crate) async fn reconcile_liked(
+        self: &Arc<Self>,
+        g0: u64,
+        want: LikedStamp,
+        quiet: bool,
+    ) -> bool {
         if !self.login_ok().await {
             return false;
         }
         self.load_liked().await;
+        if self.generation() != g0 {
+            return false;
+        }
         let Some(e) = self.complete_liked() else {
             self.ensure_fill();
             return false;
