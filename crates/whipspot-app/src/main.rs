@@ -295,7 +295,8 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         SpotifyOutput::Core,
     )
     .with_quality(spotify_quality(quality))
-    .with_library_watch();
+    .with_library_watch()
+    .with_playback_warmup();
     if let Some(device_id) = settings.ensure_connect_device_id().map(str::to_owned) {
         let host = gethostname::gethostname();
         spotify = spotify.with_connect(ConnectOptions {

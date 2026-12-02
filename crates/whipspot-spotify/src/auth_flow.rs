@@ -91,6 +91,12 @@ impl AuthFlow for SpotifyProvider {
                     if matches!(result, Ok(()) | Err(AuthError::CredentialStore)) {
                         self.host.end_session().await;
                     }
+                    // A stored login is warmed again: its session opens ahead of the first play.
+                    if result.is_ok()
+                        && let Some(w) = &self.warm
+                    {
+                        w.notify_one();
+                    }
                     if let Some(c) = &self.connect {
                         match result {
                             Ok(()) => c.restart().await,

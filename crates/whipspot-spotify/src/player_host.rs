@@ -179,17 +179,48 @@ impl PlayerHost {
         }
         let started = std::time::Instant::now();
         let _g = self.connect_lock.lock().await;
+        let result = self.connect_timed(why, started).await;
+        if let Err(e) = &result {
+            log::warn!("spotify playback: session not ready: {e}");
+            self.emit(UiEvent::error(e.to_string()));
+        }
+        result
+    }
+
+    /// [`Self::connect_locked`] with the debug line of how long the session took since `started`
+    /// (`why` is a fixed word). The connect lock is held by the caller.
+    async fn connect_timed(
+        &self,
+        why: &'static str,
+        started: std::time::Instant,
+    ) -> Result<(), Error> {
         let result = self.connect_locked().await;
         log::debug!(
             "spotify playback: session {} in {} ms ({why})",
             if result.is_ok() { "ready" } else { "failed" },
             started.elapsed().as_millis()
         );
-        if let Err(e) = &result {
-            log::warn!("spotify playback: session not ready: {e}");
-            self.emit(UiEvent::error(e.to_string()));
-        }
         result
+    }
+
+    /// Opens the playback session ahead of the first track (D12), so the first Play does not
+    /// wait for the token and the connect. It loads nothing, writes nothing to the engine and
+    /// publishes no event (a failure is only logged: the first play connects as it always did).
+    /// It takes the same lock as every connect, so a play that comes meanwhile waits for it and
+    /// finds the session open. Only a host that never connected is warmed: a session that was
+    /// lost is the next play's to replace.
+    pub async fn warm_up(&self) {
+        if self.backend.session_state() != SessionState::None {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let _g = self.connect_lock.lock().await;
+        if self.backend.session_state() != SessionState::None {
+            return;
+        }
+        if let Err(e) = self.connect_timed("warm-up", started).await {
+            log::warn!("spotify playback: warm-up failed: {e}");
+        }
     }
 
     /// For commands that only make sense once a track has been loaded: `Ok(false)` when no session
