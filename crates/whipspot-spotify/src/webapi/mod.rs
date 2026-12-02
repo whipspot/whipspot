@@ -623,12 +623,7 @@ impl WebApi {
         // At most two passes: the request and, after a 401, one retry with a refreshed token.
         for attempt in 0..2 {
             // Gate first: while it is closed not even a token refresh touches the network.
-            if let Err(retry_after_secs) = self.gate.check((self.clock)()) {
-                log::warn!(
-                    "web api {method} {path}: not sent, rate gate closed for {retry_after_secs} s"
-                );
-                return Err(Error::RateLimited { retry_after_secs });
-            }
+            self.gate_open(&method, path)?;
             let bearer = match forced.take() {
                 Some(t) => t,
                 None => match self.tokens.access_token().await {
@@ -643,12 +638,7 @@ impl WebApi {
             // Take the next start slot and wait for it, then look at the gate again: a 429 may
             // have closed it while this request waited.
             self.wait_for_slot().await;
-            if let Err(retry_after_secs) = self.gate.check((self.clock)()) {
-                log::warn!(
-                    "web api {method} {path}: not sent, rate gate closed for {retry_after_secs} s"
-                );
-                return Err(Error::RateLimited { retry_after_secs });
-            }
+            self.gate_open(&method, path)?;
             let mut req = self
                 .http
                 .request(method.clone(), &url)
@@ -721,6 +711,17 @@ impl WebApi {
             }
         }
         Err(Error::WebNotLoggedIn)
+    }
+
+    /// `Err(RateLimited)` while the gate is closed, logged with the path without its query.
+    fn gate_open(&self, method: &reqwest::Method, path: &str) -> Result<(), Error> {
+        self.gate.check((self.clock)()).map_err(|retry_after_secs| {
+            let path = path.split_once('?').map_or(path, |(p, _)| p);
+            log::warn!(
+                "web api {method} {path}: not sent, rate gate closed for {retry_after_secs} s"
+            );
+            Error::RateLimited { retry_after_secs }
+        })
     }
 
     /// Wait until this request's start slot ([`pace::MIN_GAP`] after the one before it).
