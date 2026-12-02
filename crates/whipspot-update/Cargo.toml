@@ -10,7 +10,7 @@ whipspot-core = { path = "../whipspot-core" }
 # The updater (D2 of the auto-update task): a git dependency pinned to one commit, so a build
 # never moves with the repository's branch. Cargo's fetch of it is the second named exception to
 # hard rule 2; nothing here contacts the update server unless the user runs an installed copy.
-lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "394cc1a3ca68a87e228bf0048f6bd58037151a44" }
+lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "9019a99f4011cf8d5489519b241181648e4e273d" }
 log = "0.4"
 
 [lints]
