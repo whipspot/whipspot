@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use whipspot_core::credential_store::CredentialStore;
 use whipspot_core::events::UiEvent;
-use whipspot_core::provider::{AuthFlow, LibErrorKind, Library, ProviderContext};
+use whipspot_core::provider::{AuthFlow, LibErrorKind, Library, ProviderContext, ReleaseGroup};
 use whipspot_testkit::MemoryStore;
 
 use super::LibraryCache;
@@ -149,6 +149,34 @@ impl Server {
                 .map(|i| json!({ "added_at": "x", "track": song_json(i) }))
                 .collect();
             return paged(q, rows);
+        }
+        if path.starts_with("/search?") {
+            let (key, row) = if path.contains("type=album") {
+                ("albums", album_json(&id(2)))
+            } else if path.contains("type=playlist") {
+                (
+                    "playlists",
+                    json!({ "id": id(9), "name": "PL", "snapshot_id": "s",
+                        "owner": { "id": "user-a" }, "collaborative": false,
+                        "tracks": { "total": 3 } }),
+                )
+            } else {
+                ("tracks", song_json(1))
+            };
+            return ok(json!({ key: { "items": [row], "total": 1, "next": null } }));
+        }
+        if let Some(rest) = path.strip_prefix("/artists/") {
+            if rest.contains("/albums?") {
+                return ok(json!({ "items": [album_json(&id(3))], "total": 1, "next": null }));
+            }
+            return ok(json!({ "id": rest, "name": "Oruna" }));
+        }
+        if let Some(rest) = path.strip_prefix("/albums/").filter(|r| !r.contains('/')) {
+            let mut a = album_json(rest);
+            a["tracks"] = json!({
+                "items": (0..3).map(song_json).collect::<Vec<_>>(), "total": 3, "next": null
+            });
+            return ok(a);
         }
         if let Some(rest) = path.strip_prefix("/albums/") {
             let q = rest.split_once("/tracks?").map(|(_, q)| q).unwrap_or("");
@@ -1407,4 +1435,201 @@ async fn a_check_in_flight_across_a_clear_changes_nothing() {
         assert!(r.file_uris().is_none());
         assert!(r.stored(&Key::Playlists).is_none());
     }
+}
+
+// ---------------------------------------------------------------- search and explore (step 5)
+
+const MIN: u64 = 60;
+
+/// A clock the test moves, in seconds.
+fn moving_clock(r: &Rig) -> Arc<std::sync::atomic::AtomicU64> {
+    let t = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let c = t.clone();
+    r.cache.set_clock(Arc::new(move || c.load(SeqCst)));
+    t
+}
+
+fn artist_uri() -> String {
+    format!("spotify:artist:{}", id(5))
+}
+
+fn album_uri() -> String {
+    format!("spotify:album:{}", id(6))
+}
+
+#[tokio::test]
+async fn a_repeated_search_sends_no_request_until_it_expires() {
+    let r = rig(0);
+    let t = moving_clock(&r);
+    let a = r.p.search("q", 0).await.unwrap();
+    assert_eq!(r.p.search("q", 0).await.unwrap(), a);
+    let b = r.p.search_albums("q", 0).await.unwrap();
+    assert_eq!(r.p.search_albums("q", 0).await.unwrap(), b);
+    let c = r.p.search_playlists("q", 0).await.unwrap();
+    assert_eq!(r.p.search_playlists("q", 0).await.unwrap(), c);
+    assert_eq!(r.requests("/search?type=track"), 1);
+    assert_eq!(r.requests("/search?type=album"), 1);
+    assert_eq!(r.requests("/search?type=playlist"), 1);
+    // Another offset or another text is another answer.
+    r.p.search("q", 20).await.unwrap();
+    r.p.search("other", 0).await.unwrap();
+    assert_eq!(r.requests("/search?type=track"), 3);
+    // Just inside ten minutes: still kept; past them: one request, then kept again.
+    t.fetch_add(10 * MIN - 1, SeqCst);
+    r.p.search("q", 0).await.unwrap();
+    assert_eq!(r.requests("/search?type=track"), 3);
+    t.fetch_add(1, SeqCst);
+    assert_eq!(r.p.search("q", 0).await.unwrap(), a);
+    assert_eq!(r.requests("/search?type=track"), 4);
+    r.p.search("q", 0).await.unwrap();
+    assert_eq!(r.requests("/search?type=track"), 4);
+    // Memory only: nothing was written.
+    r.cache.settle().await;
+    assert!(
+        std::fs::read_dir(r.folder())
+            .map(|d| d.count() == 0)
+            .unwrap_or(true)
+    );
+}
+
+#[tokio::test]
+async fn explore_answers_are_kept_for_an_hour() {
+    let r = rig(0);
+    let t = moving_clock(&r);
+    let (au, bu) = (artist_uri(), album_uri());
+    let artist = r.p.artist(&au).await.unwrap();
+    let album = r.p.album(&bu).await.unwrap();
+    let rel =
+        r.p.artist_releases(&au, ReleaseGroup::Singles, 0)
+            .await
+            .unwrap();
+    let sent = r.mock.lines().len();
+    assert_eq!(r.p.artist(&au).await.unwrap(), artist);
+    assert_eq!(r.p.album(&bu).await.unwrap(), album);
+    assert_eq!(
+        r.p.artist_releases(&au, ReleaseGroup::Singles, 0)
+            .await
+            .unwrap(),
+        rel
+    );
+    assert_eq!(r.mock.lines().len(), sent);
+    // Another group is another answer.
+    r.p.artist_releases(&au, ReleaseGroup::Albums, 0)
+        .await
+        .unwrap();
+    assert_eq!(r.mock.lines().len(), sent + 1);
+    t.fetch_add(60 * MIN - 1, SeqCst);
+    r.p.album(&bu).await.unwrap();
+    assert_eq!(r.mock.lines().len(), sent + 1);
+    t.fetch_add(1, SeqCst);
+    assert_eq!(r.p.album(&bu).await.unwrap(), album);
+    assert_eq!(r.mock.lines().len(), sent + 2);
+    r.p.artist(&au).await.unwrap();
+    assert!(r.mock.lines().len() > sent + 2);
+}
+
+#[tokio::test]
+async fn an_error_is_never_kept_by_search_or_explore() {
+    let r = rig(0);
+    *r.server.fail_once.lock().unwrap() = Some("/search?type=album".to_owned());
+    assert_eq!(
+        r.p.search_albums("q", 0).await.unwrap_err().kind,
+        LibErrorKind::Http
+    );
+    assert_eq!(r.p.search_albums("q", 0).await.unwrap().items.len(), 1);
+    assert_eq!(r.requests("/search?type=album"), 2);
+    *r.server.fail_once.lock().unwrap() = Some("/albums/".to_owned());
+    let bu = album_uri();
+    assert!(r.p.album(&bu).await.is_err());
+    assert!(r.p.album(&bu).await.is_ok());
+    assert_eq!(r.requests("/albums/"), 2);
+    // An invalid query is an error and is not kept either.
+    assert_eq!(
+        r.p.search("", 0).await.unwrap_err().kind,
+        LibErrorKind::InvalidArgument
+    );
+    assert!(r.cache.lock().search.map.len() <= 1);
+}
+
+#[tokio::test]
+async fn a_logout_empties_the_kept_answers() {
+    let r = rig(0);
+    r.p.search("q", 0).await.unwrap();
+    r.p.album(&album_uri()).await.unwrap();
+    assert_eq!(r.cache.lock().search.map.len(), 1);
+    assert_eq!(r.cache.lock().explore.map.len(), 1);
+    r.p.logout(STEP_WEB).await.unwrap();
+    r.cache.settle().await;
+    assert!(r.cache.lock().search.map.is_empty());
+    assert!(r.cache.lock().explore.map.is_empty());
+    // Not served any more: the call goes to the Web API and fails as it does without a login.
+    let sent = r.mock.lines().len();
+    assert_eq!(
+        r.p.search("q", 0).await.unwrap_err().kind,
+        LibErrorKind::WebNotLoggedIn
+    );
+    assert_eq!(r.mock.lines().len(), sent);
+}
+
+#[tokio::test]
+async fn a_clear_during_a_fetch_keeps_nothing() {
+    let r = rig(0);
+    let g0 = r.cache.generation();
+    let c = r.cache.clone();
+    // The answer arrives after a clear: it is returned, not kept.
+    let v = r
+        .cache
+        .memoized(super::MemoKey::Artist("x".to_owned()), async move {
+            c.clear().await;
+            Ok(super::MemoVal::Albums(crate::webapi::AlbumPage {
+                items: vec![],
+                skipped: 0,
+                next_offset: None,
+                total: Some(0),
+            }))
+        })
+        .await;
+    assert!(v.is_ok());
+    assert_ne!(r.cache.generation(), g0);
+    assert!(r.cache.lock().explore.map.is_empty());
+}
+
+#[test]
+fn the_sixty_fifth_answer_evicts_the_oldest() {
+    let mut m = super::Memo::default();
+    let page = super::MemoVal::Albums(crate::webapi::AlbumPage {
+        items: vec![],
+        skipped: 0,
+        next_offset: None,
+        total: Some(0),
+    });
+    for i in 0..65u32 {
+        m.put(super::MemoKey::Songs(format!("q{i}"), 0), 1, page.clone());
+    }
+    assert_eq!(m.map.len(), 64);
+    assert_eq!(m.order.len(), 64);
+    assert!(
+        m.get(&super::MemoKey::Songs("q0".into(), 0), 1, 10)
+            .is_none()
+    );
+    assert!(
+        m.get(&super::MemoKey::Songs("q1".into(), 0), 1, 10)
+            .is_some()
+    );
+    assert!(
+        m.get(&super::MemoKey::Songs("q64".into(), 0), 1, 10)
+            .is_some()
+    );
+    // A key put again moves to the back and does not grow the map.
+    m.put(super::MemoKey::Songs("q1".into(), 0), 2, page.clone());
+    m.put(super::MemoKey::Songs("new".into(), 0), 2, page);
+    assert_eq!(m.map.len(), 64);
+    assert!(
+        m.get(&super::MemoKey::Songs("q2".into(), 0), 2, 10)
+            .is_none()
+    );
+    assert!(
+        m.get(&super::MemoKey::Songs("q1".into(), 0), 2, 10)
+            .is_some()
+    );
 }

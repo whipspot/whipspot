@@ -14,6 +14,9 @@
 //!   walk asks `me()` before it installs; a different account clears everything and sends one
 //!   `LibraryChanged`. A failed `me()` keeps serving.
 //! * No std lock is held across an `.await`.
+//! * Search answers (10 minutes) and artist, release and explored-album answers (1 hour) are kept
+//!   in memory only, at most 64 of each, never on disk, emptied by the same clear; an error is
+//!   never kept and nothing about a query is logged.
 //!
 //! Logs name the list's kind and counts only, never an id, a name or the account.
 
@@ -23,7 +26,8 @@ pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use whipspot_core::events::UiEvent;
+use whipspot_core::provider::{AlbumDetail, ArtistPage, ReleaseGroup};
 
 use crate::auth_manager::WebTokens;
 use crate::provider::ID;
@@ -48,6 +53,15 @@ pub(crate) const CACHED_PAGE: usize = 500;
 /// How long an album's tracks are served from the cache (D3 of liked-cache): an album's track
 /// list almost never changes, and nothing tells the cache when it does.
 const ALBUM_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// How long a search answer is kept in memory (D3 of liked-cache).
+const SEARCH_TTL_SECS: u64 = 10 * 60;
+
+/// How long an artist page, an artist's releases or an explored album is kept in memory.
+const EXPLORE_TTL_SECS: u64 = 60 * 60;
+
+/// Answers each short-lived memory map keeps (search; explore).
+const MEMO_MAX: usize = 64;
 
 /// Seconds since the Unix epoch; injected so a test can move time.
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -76,6 +90,70 @@ pub(crate) struct LibraryCache {
     clock: Mutex<Clock>,
 }
 
+/// What an answer kept for a while is asked by (search: the exact query text, kept in memory
+/// only; explore: a URI, its release group and offset).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MemoKey {
+    Songs(String, u32),
+    Albums(String, u32),
+    Playlists(String, u32),
+    Artist(String),
+    Album(String),
+    Releases(String, ReleaseGroup, u32),
+}
+
+/// A kept answer.
+#[derive(Clone)]
+enum MemoVal {
+    Tracks(TrackPage),
+    Albums(AlbumPage),
+    Playlists(PlaylistPage),
+    Artist(ArtistPage),
+    Album(AlbumDetail),
+}
+
+/// A bounded map of answers with an expiry on the injected clock; the oldest answer leaves when
+/// it is full. Never persisted.
+#[derive(Default)]
+struct Memo {
+    map: HashMap<MemoKey, (u64, MemoVal)>,
+    /// Keys, oldest first.
+    order: VecDeque<MemoKey>,
+}
+
+impl Memo {
+    /// The answer for `key` while it is younger than `ttl` (seconds), else `None` (an expired
+    /// one is dropped).
+    fn get(&mut self, key: &MemoKey, now: u64, ttl: u64) -> Option<MemoVal> {
+        let (at, v) = self.map.get(key)?;
+        if now < at.saturating_add(ttl) {
+            return Some(v.clone());
+        }
+        self.remove(key);
+        None
+    }
+
+    fn remove(&mut self, key: &MemoKey) {
+        if self.map.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn put(&mut self, key: MemoKey, now: u64, v: MemoVal) {
+        self.remove(&key);
+        while self.order.len() >= MEMO_MAX {
+            match self.order.pop_front() {
+                Some(old) => {
+                    self.map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, (now, v));
+    }
+}
+
 /// Everything a clear resets.
 #[derive(Default)]
 struct State {
@@ -90,6 +168,10 @@ struct State {
     playlist_tracks: HashMap<String, ListState>,
     /// By album id, at most [`store::MAX_ALBUM_FILES`].
     album_tracks: HashMap<String, ListState>,
+    /// Search answers (memory only, never written to disk).
+    search: Memo,
+    /// Artist, release and explored-album answers (memory only).
+    explore: Memo,
 }
 
 impl State {
@@ -429,6 +511,147 @@ impl LibraryCache {
     }
 
     /// Replaces the clock (tests move time with it).
+    /// Which map an answer lives in, and for how long.
+    fn memo_of<'a>(st: &'a mut State, key: &MemoKey) -> (&'a mut Memo, u64) {
+        match key {
+            MemoKey::Songs(..) | MemoKey::Albums(..) | MemoKey::Playlists(..) => {
+                (&mut st.search, SEARCH_TTL_SECS)
+            }
+            _ => (&mut st.explore, EXPLORE_TTL_SECS),
+        }
+    }
+
+    /// The kept answer for `key`, or what `fetch` brings, kept for the next ask. An error is
+    /// never kept, and nothing is kept (or served) while no Web login is stored or when a clear
+    /// came while the fetch ran. Nothing here is logged: a query is the user's own text.
+    async fn memoized<F>(&self, key: MemoKey, fetch: F) -> Result<MemoVal, Error>
+    where
+        F: Future<Output = Result<MemoVal, Error>>,
+    {
+        if !self.login_ok().await {
+            return fetch.await;
+        }
+        let now = self.now();
+        let g0 = {
+            let mut st = self.lock();
+            let (m, ttl) = Self::memo_of(&mut st, &key);
+            if let Some(v) = m.get(&key, now, ttl) {
+                return Ok(v);
+            }
+            self.generation()
+        };
+        let v = fetch.await?;
+        let mut st = self.lock();
+        if self.generation() == g0 {
+            let now = self.now();
+            Self::memo_of(&mut st, &key).0.put(key, now, v.clone());
+        }
+        Ok(v)
+    }
+
+    /// One page of track search results, kept for 10 minutes.
+    pub(crate) async fn search_tracks(&self, query: &str, offset: u32) -> Result<TrackPage, Error> {
+        let api = self.api.clone();
+        let q = query.to_owned();
+        let v = self
+            .memoized(MemoKey::Songs(q.clone(), offset), async move {
+                api.search_tracks(&q, offset).await.map(MemoVal::Tracks)
+            })
+            .await?;
+        match v {
+            MemoVal::Tracks(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
+    /// One page of album search results, kept for 10 minutes.
+    pub(crate) async fn search_albums(&self, query: &str, offset: u32) -> Result<AlbumPage, Error> {
+        let api = self.api.clone();
+        let q = query.to_owned();
+        let v = self
+            .memoized(MemoKey::Albums(q.clone(), offset), async move {
+                api.search_albums(&q, offset).await.map(MemoVal::Albums)
+            })
+            .await?;
+        match v {
+            MemoVal::Albums(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
+    /// One page of playlist search results, kept for 10 minutes.
+    pub(crate) async fn search_playlists(
+        &self,
+        query: &str,
+        offset: u32,
+    ) -> Result<PlaylistPage, Error> {
+        let api = self.api.clone();
+        let q = query.to_owned();
+        let v = self
+            .memoized(MemoKey::Playlists(q.clone(), offset), async move {
+                api.search_playlists(&q, offset)
+                    .await
+                    .map(MemoVal::Playlists)
+            })
+            .await?;
+        match v {
+            MemoVal::Playlists(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
+    /// An artist page, kept for an hour.
+    pub(crate) async fn artist_page(&self, uri: &str) -> Result<ArtistPage, Error> {
+        let api = self.api.clone();
+        let u = uri.to_owned();
+        let v = self
+            .memoized(MemoKey::Artist(u.clone()), async move {
+                api.artist_page(&u).await.map(MemoVal::Artist)
+            })
+            .await?;
+        match v {
+            MemoVal::Artist(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
+    /// An explored album (its header and tracks), kept for an hour.
+    pub(crate) async fn album(&self, uri: &str) -> Result<AlbumDetail, Error> {
+        let api = self.api.clone();
+        let u = uri.to_owned();
+        let v = self
+            .memoized(MemoKey::Album(u.clone()), async move {
+                api.album(&u).await.map(MemoVal::Album)
+            })
+            .await?;
+        match v {
+            MemoVal::Album(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
+    /// One page of an artist's releases, kept for an hour.
+    pub(crate) async fn artist_releases(
+        &self,
+        uri: &str,
+        group: ReleaseGroup,
+        offset: u32,
+    ) -> Result<AlbumPage, Error> {
+        let api = self.api.clone();
+        let u = uri.to_owned();
+        let v = self
+            .memoized(MemoKey::Releases(u.clone(), group, offset), async move {
+                api.artist_releases(&u, group, offset)
+                    .await
+                    .map(MemoVal::Albums)
+            })
+            .await?;
+        match v {
+            MemoVal::Albums(p) => Ok(p),
+            _ => Err(Error::UnexpectedShape),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_clock(&self, c: Clock) {
         *self.clock.lock().unwrap_or_else(|e| e.into_inner()) = c;
