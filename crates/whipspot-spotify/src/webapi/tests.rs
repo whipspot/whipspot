@@ -231,9 +231,20 @@ struct Rig {
     mock: Mock,
     web: Arc<FakeWeb>,
     clock: Arc<Clock>,
+    /// The waits the pacer asked for (only a paced rig records them).
+    sleeps: Arc<Mutex<Vec<Duration>>>,
 }
 
 fn rig_with_login(script: Vec<Canned>, logged_in: bool) -> Rig {
+    rig_build(script, logged_in, false)
+}
+
+/// A rig with the production gap whose sleeper records the wait and moves the fake clock by it.
+fn rig_paced(script: Vec<Canned>) -> Rig {
+    rig_build(script, true, true)
+}
+
+fn rig_build(script: Vec<Canned>, logged_in: bool, paced: bool) -> Rig {
     let store = Arc::new(MemoryStore::default());
     if logged_in {
         store
@@ -260,16 +271,26 @@ fn rig_with_login(script: Vec<Canned>, logged_in: bool) -> Rig {
         offset_ms: AtomicUsize::new(0),
     });
     let c = clock.clone();
-    let api = WebApi::for_test(
-        auth.web(),
-        mock.base.clone(),
-        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64)),
-    );
+    let now: super::Clock =
+        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64));
+    let sleeps: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let api = if paced {
+        let (c, log) = (clock.clone(), sleeps.clone());
+        let sleeper: pace::Sleeper = Arc::new(move |d| {
+            log.lock().unwrap().push(d);
+            c.offset_ms.fetch_add(d.as_millis() as usize, SeqCst);
+            Box::pin(async {})
+        });
+        WebApi::for_test_paced(auth.web(), mock.base.clone(), now, sleeper)
+    } else {
+        WebApi::for_test(auth.web(), mock.base.clone(), now)
+    };
     Rig {
         api,
         mock,
         web,
         clock,
+        sleeps,
     }
 }
 
@@ -580,15 +601,123 @@ async fn playlist_ids_are_validated_before_any_request() {
 async fn offsets_beyond_the_row_cap_are_rejected_locally() {
     let r = rig(vec![]);
     assert_eq!(
-        r.api.liked_tracks(MAX_ROWS).await,
+        r.api.liked_tracks(LIBRARY_MAX_ROWS).await,
         Err(Error::InvalidOffset)
     );
     assert_eq!(
         r.api.playlist_items(PL, u32::MAX).await,
         Err(Error::InvalidOffset)
     );
-    assert_eq!(r.api.playlists(MAX_ROWS).await, Err(Error::InvalidOffset));
+    assert_eq!(
+        r.api.playlists(LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
     assert_eq!(r.mock.count(), 0);
+}
+
+/// D6 of liked-cache: the library lists reach `LIBRARY_MAX_ROWS`, artist releases stay at
+/// `MAX_ROWS`, and a liked page whose next offset reaches the cap says `truncated`.
+#[tokio::test]
+async fn the_library_cap_is_separate_from_the_releases_cap() {
+    assert_eq!(LIBRARY_MAX_ROWS, 10_000);
+    assert_eq!(MAX_ROWS, 2000);
+    let entries: Vec<_> = (0..50).map(|_| json!({"track": track(A)})).collect();
+    let r = rig(vec![
+        ok(items_page(
+            entries.clone(),
+            json!("https://api.spotify.com/x"),
+        )),
+        ok(items_page(entries, json!("https://api.spotify.com/x"))),
+    ]);
+    let page = r.api.liked_tracks(LIBRARY_MAX_ROWS - 100).await.unwrap();
+    assert_eq!(
+        (page.next_offset, page.truncated),
+        (Some(LIBRARY_MAX_ROWS - 50), false)
+    );
+    let page = r.api.liked_tracks(LIBRARY_MAX_ROWS - 50).await.unwrap();
+    assert_eq!((page.next_offset, page.truncated), (None, true));
+    assert_eq!(r.mock.count(), 2);
+    // The last offset the cap allows is accepted (it reaches the network); the cap itself is not.
+    let r = rig(vec![ok(items_page(vec![], json!(null)))]);
+    assert!(r.api.liked_tracks(LIBRARY_MAX_ROWS - 1).await.is_ok());
+    assert_eq!(r.mock.count(), 1);
+    assert_eq!(
+        r.api.liked_tracks(LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api.playlist_items(PL, LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api.album_tracks(A, LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api
+            .artist_releases(&format!("spotify:artist:{A}"), ReleaseGroup::All, MAX_ROWS)
+            .await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(r.mock.count(), 1);
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[tokio::test]
+async fn requests_start_at_least_the_gap_apart() {
+    let page = || ok(items_page(vec![json!({"track": track(A)})], json!(null)));
+    let r = rig_paced(vec![page(), page(), page()]);
+    for _ in 0..3 {
+        r.api.liked_tracks(0).await.unwrap();
+    }
+    assert_eq!(*r.sleeps.lock().unwrap(), [ms(0), ms(250), ms(250)]);
+    assert_eq!(pace::MIN_GAP, ms(250));
+    // Idle for longer than the gap: the next request goes at once.
+    r.clock.advance(5);
+    r.api.liked_tracks(0).await.unwrap_err(); // the script is spent; the wait is what counts
+    assert_eq!(r.sleeps.lock().unwrap().last(), Some(&ms(0)));
+}
+
+#[tokio::test]
+async fn the_401_retry_is_paced_too() {
+    let r = rig_paced(vec![
+        status(401),
+        ok(items_page(vec![json!({"track": track(A)})], json!(null))),
+    ]);
+    r.api.liked_tracks(0).await.unwrap();
+    assert_eq!(r.mock.count(), 2);
+    assert_eq!(*r.sleeps.lock().unwrap(), [ms(0), ms(250)]);
+}
+
+#[tokio::test]
+async fn a_closed_gate_fails_at_once_without_waiting() {
+    let r = rig_paced(vec![too_many(Some("30")), status(599)]);
+    assert_eq!(
+        r.api.liked_tracks(0).await,
+        Err(Error::RateLimited {
+            retry_after_secs: 30
+        })
+    );
+    let waits = r.sleeps.lock().unwrap().len();
+    assert_eq!(
+        r.api.liked_tracks(0).await,
+        Err(Error::RateLimited {
+            retry_after_secs: 30
+        })
+    );
+    assert_eq!(r.sleeps.lock().unwrap().len(), waits, "no wait, no request");
+    assert_eq!(r.mock.count(), 1);
+}
+
+#[tokio::test]
+async fn a_bulk_pause_waits_exactly_the_bulk_gap() {
+    let r = rig_paced(vec![]);
+    r.api.bulk_pause().await;
+    assert_eq!(*r.sleeps.lock().unwrap(), [pace::BULK_GAP]);
+    assert_eq!(pace::BULK_GAP, Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -829,7 +958,7 @@ async fn new_endpoints_validate_locally_and_go_through_the_gate() {
     );
     assert_eq!(r.api.album_tracks("../x", 0).await, Err(Error::InvalidId));
     assert_eq!(
-        r.api.saved_albums(MAX_ROWS).await,
+        r.api.saved_albums(LIBRARY_MAX_ROWS).await,
         Err(Error::InvalidOffset)
     );
     assert_eq!(r.mock.count(), 0);

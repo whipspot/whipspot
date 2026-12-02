@@ -18,10 +18,14 @@
 //! * Strictly one request at a time per call, on demand, paged by offset computed here.
 //! * First 429: the [`gate::RateGate`] closes; every later call fails without touching the network
 //!   until the cooldown ends. 401: one forced token refresh and one retry of that request. No
-//!   sleeping, no retry loop anywhere.
+//!   retry loop anywhere.
+//! * Pacing (D5 of liked-cache): any two requests start at least [`pace::MIN_GAP`] apart, retries
+//!   included, and a background walk of pages waits [`pace::BULK_GAP`] between pages
+//!   ([`WebApi::bulk_pause`]). A closed gate still fails at once, without waiting.
 
 pub mod gate;
 pub mod model;
+pub mod pace;
 
 use std::{
     fmt,
@@ -41,10 +45,11 @@ use crate::{
 };
 use gate::{RateGate, cooldown_secs};
 pub use model::{
-    Album, AlbumDetail, AlbumPage, Artist, ArtistPage, Fingerprint, MAX_ROWS, MAX_TEXT_CHARS,
-    Playlist, PlaylistPage, Readable, ReleaseGroup, SEARCH_MAX_ROWS, Track, TrackPage,
-    UnexpectedShape,
+    Album, AlbumDetail, AlbumPage, Artist, ArtistPage, Fingerprint, LIBRARY_MAX_ROWS, MAX_ROWS,
+    MAX_TEXT_CHARS, Playlist, PlaylistPage, Readable, ReleaseGroup, SEARCH_MAX_ROWS, Track,
+    TrackPage, UnexpectedShape,
 };
+use pace::{MIN_GAP, Pacer, Sleeper};
 
 /// Items per request (the documented maximum for the endpoints used).
 pub const PAGE_SIZE: u32 = 50;
@@ -188,6 +193,11 @@ pub struct WebApi {
     base: String,
     gate: RateGate,
     clock: Clock,
+    /// Hands out the start slots of requests, `gap` apart (a std mutex, never held across an
+    /// `.await`), and the sleep that waits for a slot.
+    pacer: Mutex<Pacer>,
+    gap: Duration,
+    sleeper: Sleeper,
     /// The logged-in user's id once asked for, and a generation bumped by
     /// [`WebApi::forget_user`] so an answer that was in flight across a logout is not kept.
     me: Mutex<(u64, Option<String>)>,
@@ -206,16 +216,43 @@ impl WebApi {
     /// let _ = WebApi::new(auth.playback());
     /// ```
     pub fn new(tokens: WebTokens) -> Self {
-        Self::build(tokens, API_BASE.to_owned(), Arc::new(Instant::now), false)
+        Self::build(
+            tokens,
+            API_BASE.to_owned(),
+            Arc::new(Instant::now),
+            pace::tokio_sleeper(),
+            MIN_GAP,
+            false,
+        )
     }
 
-    /// Test constructor: plain-HTTP mock server, injected clock, no system proxy.
+    /// Test constructor: plain-HTTP mock server, injected clock, no system proxy, no pacing.
     #[cfg(test)]
     fn for_test(tokens: WebTokens, base: String, clock: Clock) -> Self {
-        Self::build(tokens, base, clock, true)
+        Self::build(
+            tokens,
+            base,
+            clock,
+            pace::tokio_sleeper(),
+            Duration::ZERO,
+            true,
+        )
     }
 
-    fn build(tokens: WebTokens, base: String, clock: Clock, no_proxy: bool) -> Self {
+    /// Test constructor with the production gap and an injected sleep, to watch the pacing.
+    #[cfg(test)]
+    fn for_test_paced(tokens: WebTokens, base: String, clock: Clock, sleeper: Sleeper) -> Self {
+        Self::build(tokens, base, clock, sleeper, MIN_GAP, true)
+    }
+
+    fn build(
+        tokens: WebTokens,
+        base: String,
+        clock: Clock,
+        sleeper: Sleeper,
+        gap: Duration,
+        no_proxy: bool,
+    ) -> Self {
         let mut b = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
@@ -228,6 +265,9 @@ impl WebApi {
             base,
             gate: RateGate::default(),
             clock,
+            pacer: Mutex::new(Pacer::default()),
+            gap,
+            sleeper,
             me: Mutex::new((0, None)),
             sent: AtomicU64::new(0),
         }
@@ -260,7 +300,7 @@ impl WebApi {
 
     /// One page of the user's playlists (the synthetic "Liked Songs" entry is the UI's).
     pub async fn playlists(&self, offset: u32) -> Result<PlaylistPage, Error> {
-        check_offset(offset)?;
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
         let me = self.me().await?;
         let v = self
             .get(
@@ -309,7 +349,7 @@ impl WebApi {
 
     /// One page of the user's liked songs.
     pub async fn liked_tracks(&self, offset: u32) -> Result<TrackPage, Error> {
-        check_offset(offset)?;
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
         let v = self
             .get(
                 &format!("/me/tracks?limit={PAGE_SIZE}&offset={offset}"),
@@ -321,7 +361,7 @@ impl WebApi {
 
     /// One page of the user's saved albums (`user-library-read`).
     pub async fn saved_albums(&self, offset: u32) -> Result<AlbumPage, Error> {
-        check_offset(offset)?;
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
         let v = self
             .get(
                 &format!("/me/albums?limit={PAGE_SIZE}&offset={offset}"),
@@ -337,7 +377,7 @@ impl WebApi {
         if !is_spotify_id(id) {
             return Err(Error::InvalidId);
         }
-        check_offset(offset)?;
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
         let v = self
             .get(
                 &format!("/albums/{id}/tracks?limit={PAGE_SIZE}&offset={offset}"),
@@ -414,7 +454,7 @@ impl WebApi {
         offset: u32,
     ) -> Result<AlbumPage, Error> {
         let id = artist_uri_id(uri).ok_or(Error::InvalidId)?;
-        check_offset(offset)?;
+        check_offset(offset, MAX_ROWS)?;
         let groups = match group {
             ReleaseGroup::All => "album,single,compilation,appears_on",
             ReleaseGroup::Albums => "album,compilation",
@@ -467,7 +507,7 @@ impl WebApi {
         if !is_spotify_id(id) {
             return Err(Error::InvalidId);
         }
-        check_offset(offset)?;
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
         let v = self
             .get(
                 &format!("/playlists/{id}/items?limit={PAGE_SIZE}&offset={offset}"),
@@ -588,6 +628,15 @@ impl WebApi {
                     }
                 },
             };
+            // Take the next start slot and wait for it, then look at the gate again: a 429 may
+            // have closed it while this request waited.
+            self.wait_for_slot().await;
+            if let Err(retry_after_secs) = self.gate.check((self.clock)()) {
+                log::warn!(
+                    "web api {method} {path}: not sent, rate gate closed for {retry_after_secs} s"
+                );
+                return Err(Error::RateLimited { retry_after_secs });
+            }
             let mut req = self
                 .http
                 .request(method.clone(), &url)
@@ -662,6 +711,20 @@ impl WebApi {
         Err(Error::WebNotLoggedIn)
     }
 
+    /// Wait until this request's start slot ([`pace::MIN_GAP`] after the one before it).
+    async fn wait_for_slot(&self) {
+        let now = (self.clock)();
+        let start = self.pacer.lock().unwrap().reserve(now, self.gap);
+        (self.sleeper)(start.saturating_duration_since(now)).await;
+    }
+
+    /// The pause between the pages of a background walk ([`pace::BULK_GAP`]), through the same
+    /// sleeper as the request spacing.
+    #[allow(dead_code)] // used by the cache's walks (step 3)
+    pub(crate) async fn bulk_pause(&self) {
+        (self.sleeper)(pace::BULK_GAP).await;
+    }
+
     /// A token-endpoint 429 also closes the gate (do not loop on it); everything else maps over.
     fn auth_failed(&self, e: &AuthError) -> Error {
         if let AuthError::RateLimited { retry_after_secs } = e {
@@ -703,8 +766,9 @@ fn checked_search(query: &str, offset: u32) -> Result<&str, Error> {
     Ok(q)
 }
 
-fn check_offset(offset: u32) -> Result<(), Error> {
-    if offset < MAX_ROWS {
+/// `cap` is the list's row cap ([`LIBRARY_MAX_ROWS`] or [`MAX_ROWS`]).
+fn check_offset(offset: u32, cap: u32) -> Result<(), Error> {
+    if offset < cap {
         Ok(())
     } else {
         Err(Error::InvalidOffset)

@@ -11,8 +11,13 @@ use crate::uri::{album_uri_id, artist_uri_id, is_spotify_id, parse_track_uri};
 
 /// Longest string kept for a name, artist or album.
 pub const MAX_TEXT_CHARS: usize = 200;
-/// Rows loaded per source are capped here; paging stops and the page says `truncated`.
+/// Rows loaded per artist-releases list are capped here; paging stops and the page says
+/// `truncated`.
 pub const MAX_ROWS: u32 = 2000;
+/// The same cap for the user's own library lists (liked songs, playlists, saved albums, the
+/// tracks of a playlist or an album): with the on-disk cache a long walk is a one-time paced cost
+/// (D6 of liked-cache).
+pub const LIBRARY_MAX_ROWS: u32 = 10_000;
 /// Spotify serves a search only up to this offset + limit.
 pub const SEARCH_MAX_ROWS: u32 = 1000;
 
@@ -196,7 +201,9 @@ struct Frame<'a> {
     truncated: bool,
 }
 
-fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
+/// The shared page rules; `cap` is the first offset the list never reaches ([`LIBRARY_MAX_ROWS`],
+/// [`MAX_ROWS`] or [`SEARCH_MAX_ROWS`]).
+fn page_frame(page: &Value, offset: u32, cap: u32) -> Result<Frame<'_>, UnexpectedShape> {
     let items = page
         .get("items")
         .and_then(Value::as_array)
@@ -208,10 +215,10 @@ fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
     let candidate = offset.saturating_add(raw);
     // An empty page that claims more would loop forever.
     let next = (has_more && raw > 0).then_some(candidate);
-    let truncated = next.is_some_and(|n| n >= MAX_ROWS);
+    let truncated = next.is_some_and(|n| n >= cap);
     Ok(Frame {
         entries: items,
-        next_offset: next.filter(|n| *n < MAX_ROWS),
+        next_offset: next.filter(|n| *n < cap),
         total: as_u32(page.get("total")),
         truncated,
     })
@@ -219,25 +226,24 @@ fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
 
 /// Parse a page of playlist items or liked songs (`item` / `track` keys both accepted).
 pub fn parse_track_page(page: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
-    parse_tracks(page, offset, entry_object)
+    parse_tracks(page, offset, LIBRARY_MAX_ROWS, entry_object)
 }
 
 /// Parse a page whose entries are track objects themselves (`/albums/{id}/tracks`). A simplified
 /// track has no `album` object, so `album` comes back empty; the caller knows the album.
 pub fn parse_album_tracks_page(page: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
-    parse_tracks(page, offset, |e| e.is_object().then_some(e))
+    parse_tracks(page, offset, LIBRARY_MAX_ROWS, |e| {
+        e.is_object().then_some(e)
+    })
 }
 
 /// Parse `/search?type=track`: the page is the response's `tracks` object, entries are tracks.
 /// Spotify serves at most [`SEARCH_MAX_ROWS`] results for a query, so paging stops there.
 pub fn parse_search_page(resp: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
     let page = resp.get("tracks").ok_or(UnexpectedShape)?;
-    let mut r = parse_tracks(page, offset, |e| e.is_object().then_some(e))?;
-    if r.next_offset.is_some_and(|n| n >= SEARCH_MAX_ROWS) {
-        r.next_offset = None;
-        r.truncated = true;
-    }
-    Ok(r)
+    parse_tracks(page, offset, SEARCH_MAX_ROWS, |e| {
+        e.is_object().then_some(e)
+    })
 }
 
 /// Parse `/search?type=album`: the page is the response's `albums` object, entries are album
@@ -250,7 +256,7 @@ pub fn parse_search_albums(resp: &Value, offset: u32) -> Result<AlbumPage, Unexp
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, SEARCH_MAX_ROWS)?;
     let mut items: Vec<Album> = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -262,7 +268,7 @@ pub fn parse_search_albums(resp: &Value, offset: u32) -> Result<AlbumPage, Unexp
     Ok(AlbumPage {
         items,
         skipped,
-        next_offset: next_offset.filter(|n| *n < SEARCH_MAX_ROWS),
+        next_offset,
         total,
     })
 }
@@ -276,14 +282,13 @@ pub fn parse_search_playlists(
     me: &str,
 ) -> Result<PlaylistPage, UnexpectedShape> {
     let page = resp.get("playlists").ok_or(UnexpectedShape)?;
-    let mut r = parse_playlist_page(page, offset, me)?;
-    r.next_offset = r.next_offset.filter(|n| *n < SEARCH_MAX_ROWS);
-    Ok(r)
+    playlist_page(page, offset, me, SEARCH_MAX_ROWS)
 }
 
 fn parse_tracks(
     page: &Value,
     offset: u32,
+    cap: u32,
     object: impl Fn(&Value) -> Option<&Value>,
 ) -> Result<TrackPage, UnexpectedShape> {
     let Frame {
@@ -291,7 +296,7 @@ fn parse_tracks(
         next_offset,
         total,
         truncated,
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, cap)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -331,12 +336,21 @@ pub fn parse_playlist_page(
     offset: u32,
     me: &str,
 ) -> Result<PlaylistPage, UnexpectedShape> {
+    playlist_page(page, offset, me, LIBRARY_MAX_ROWS)
+}
+
+fn playlist_page(
+    page: &Value,
+    offset: u32,
+    me: &str,
+    cap: u32,
+) -> Result<PlaylistPage, UnexpectedShape> {
     let Frame {
         entries,
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, cap)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -406,7 +420,7 @@ pub fn parse_album_page(page: &Value, offset: u32) -> Result<AlbumPage, Unexpect
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -481,7 +495,7 @@ pub fn parse_releases_page(
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, MAX_ROWS)?;
     let mut items: Vec<Album> = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -533,7 +547,7 @@ pub fn parse_album_detail(v: &Value, uri: &str) -> Result<AlbumDetail, Unexpecte
         .filter(|t| t.is_object())
         .or_else(|| v.get("items").filter(|i| i.is_object()))
         .ok_or(UnexpectedShape)?;
-    let mut tracks = parse_tracks(page, 0, |e| e.is_object().then_some(e))?;
+    let mut tracks = parse_tracks(page, 0, LIBRARY_MAX_ROWS, |e| e.is_object().then_some(e))?;
     let link = EntityRef {
         uri: album.uri.clone(),
         name: album.name.clone(),
@@ -593,7 +607,7 @@ pub fn parse_playlist_stamps(
         entries,
         next_offset,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
     let stamps = entries
         .iter()
         .filter_map(|e| {
@@ -811,10 +825,11 @@ mod tests {
     fn the_row_cap_stops_paging_and_says_so() {
         let entries: Vec<Value> = (0..50).map(|_| json!({"item": track(A, "t")})).collect();
         let more = json!("https://api.spotify.com/x");
-        let r = parse_track_page(&page(entries.clone(), more.clone()), 1950).unwrap();
+        let last = LIBRARY_MAX_ROWS - 50;
+        let r = parse_track_page(&page(entries.clone(), more.clone()), last).unwrap();
         assert_eq!((r.next_offset, r.truncated), (None, true));
-        let r = parse_track_page(&page(entries, more), 1900).unwrap();
-        assert_eq!((r.next_offset, r.truncated), (Some(1950), false));
+        let r = parse_track_page(&page(entries, more), last - 50).unwrap();
+        assert_eq!((r.next_offset, r.truncated), (Some(last), false));
     }
 
     // ---- playlists
