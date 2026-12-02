@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::store::{Entry, Key, Rows, TrackRow};
 use super::{CACHED_PAGE, LibraryCache, now_secs};
-use crate::uri::parse_track_uri;
+use crate::uri::{album_uri_id, parse_track_uri};
 use crate::webapi::model::LikedPage;
 use crate::webapi::{Error, LIBRARY_MAX_ROWS, TrackPage};
 
@@ -679,24 +679,39 @@ impl LibraryCache {
         self.head_sync(Some(want), !quiet).await.unwrap_or(false)
     }
 
-    /// Like state of `uris`, in their order: track URIs from a complete list (no request), the
-    /// rest (albums) in one Web API call as before. Without a complete list, all of them go to
-    /// the Web API.
+    /// Like state of `uris`, in their order: track URIs from a complete Liked list and album URIs
+    /// from a complete saved-albums list (no request), the rest in one Web API call as before.
+    /// Without a complete list, its URIs go to the Web API.
     pub(crate) async fn liked(self: &Arc<Self>, uris: &[String]) -> Result<Vec<bool>, Error> {
         if !self.login_ok().await {
             return self.api_liked(uris).await;
         }
         self.load_liked().await;
-        let Some(e) = self.complete_liked() else {
+        self.load_list(&Key::Albums).await;
+        let tracks = self.complete_liked();
+        let albums = self.complete_list(&Key::Albums);
+        if tracks.is_none() && albums.is_none() {
             return self.api_liked(uris).await;
-        };
+        }
         self.verify_once();
-        let have: HashSet<&str> = rows(&e).iter().map(|r| r.track.uri.as_str()).collect();
+        let have_tracks: HashSet<&str> = tracks
+            .as_deref()
+            .map(|e| rows(e).iter().map(|r| r.track.uri.as_str()).collect())
+            .unwrap_or_default();
+        let have_albums: HashSet<&str> = albums
+            .as_deref()
+            .map(|e| match &e.rows {
+                Rows::Albums(r) => r.iter().map(|r| r.album.id.as_str()).collect(),
+                _ => HashSet::new(),
+            })
+            .unwrap_or_default();
         let mut out = vec![false; uris.len()];
         let mut rest = Vec::new();
         for (i, u) in uris.iter().enumerate() {
-            if is_track_uri(u) {
-                out[i] = have.contains(u.as_str());
+            if tracks.is_some() && is_track_uri(u) {
+                out[i] = have_tracks.contains(u.as_str());
+            } else if let (Some(_), Some(id)) = (&albums, album_uri_id(u)) {
+                out[i] = have_albums.contains(id);
             } else {
                 rest.push(i);
             }

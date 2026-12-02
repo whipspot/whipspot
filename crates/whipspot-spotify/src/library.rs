@@ -56,9 +56,12 @@ impl SpotifyProvider {
 impl Library for SpotifyProvider {
     fn playlists(&self, offset: u32) -> BoxFuture<'_, Result<PlaylistPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.seen(self.api.playlists(offset).await).await, || {
-                format!("playlists offset {offset}")
-            })
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
+            let r = match &self.cache {
+                Some(c) => c.playlists(offset).await,
+                None => self.api.playlists(offset).await,
+            };
+            logged(r, || format!("playlists offset {offset}"))
         })
     }
 
@@ -79,18 +82,21 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(
-                self.seen(self.api.playlist_items(id, offset).await).await,
-                || format!("playlist {id} items offset {offset}"),
-            )
+            let r = match &self.cache {
+                Some(c) => c.playlist_items(id, offset).await,
+                None => self.api.playlist_items(id, offset).await,
+            };
+            logged(r, || format!("playlist {id} items offset {offset}"))
         })
     }
 
     fn albums(&self, offset: u32) -> BoxFuture<'_, Result<AlbumPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.seen(self.api.saved_albums(offset).await).await, || {
-                format!("saved albums offset {offset}")
-            })
+            let r = match &self.cache {
+                Some(c) => c.saved_albums(offset).await,
+                None => self.api.saved_albums(offset).await,
+            };
+            logged(r, || format!("saved albums offset {offset}"))
         })
     }
 
@@ -100,10 +106,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(
-                self.seen(self.api.album_tracks(id, offset).await).await,
-                || format!("album {id} tracks offset {offset}"),
-            )
+            let r = match &self.cache {
+                Some(c) => c.album_tracks(id, offset).await,
+                None => self.api.album_tracks(id, offset).await,
+            };
+            logged(r, || format!("album {id} tracks offset {offset}"))
         })
     }
 
@@ -168,7 +175,7 @@ impl Library for SpotifyProvider {
             if r.is_ok()
                 && let Some(c) = &self.cache
             {
-                c.after_set_liked(uri, liked).await;
+                c.after_set_saved(uri, liked).await;
             }
             logged(self.seen(r).await, || format!("set liked {uri} {liked}"))
         })

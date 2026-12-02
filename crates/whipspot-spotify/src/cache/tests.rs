@@ -14,10 +14,10 @@ use whipspot_core::provider::{AuthFlow, LibErrorKind, Library, ProviderContext};
 use whipspot_testkit::MemoryStore;
 
 use super::LibraryCache;
-use super::store::{Entry, Key, Rows, Store, TrackRow};
+use super::store::{AlbumRow, Entry, Key, PlaylistRow, Rows, Store, TrackRow};
 use crate::auth::Secret;
 use crate::provider::SpotifyProvider;
-use crate::webapi::model::{EntityRef, Track};
+use crate::webapi::model::{Album, AlbumKind, EntityRef, Playlist, Readable, Track};
 use crate::webapi::pace::BULK_GAP;
 use crate::webapi::tests::{Canned, FakeWeb, Mock, ok, paced_api, status};
 use crate::{accounts, provider::STEP_WEB};
@@ -44,6 +44,14 @@ struct Server {
     /// The n-th `/me/tracks` request waits: it says so on the first channel and answers once
     /// the second one says go.
     pause: Mutex<Option<Pause>>,
+    /// The playlists: `(id, snapshot_id)`.
+    playlists: Mutex<Vec<(String, String)>>,
+    /// The saved albums: `(id, added_at)`, newest first.
+    albums: Mutex<Vec<(String, String)>>,
+    /// Songs `0..list_tracks` are the tracks of every playlist and album.
+    list_tracks: AtomicU32,
+    /// The next request whose path starts with this answers 500.
+    fail_once: Mutex<Option<String>>,
 }
 
 struct Pause {
@@ -62,6 +70,10 @@ impl Server {
             fail_tracks_request: Mutex::new(None),
             tracks_requests: AtomicUsize::new(0),
             pause: Mutex::new(None),
+            playlists: Mutex::new(Vec::new()),
+            albums: Mutex::new(Vec::new()),
+            list_tracks: AtomicU32::new(3),
+            fail_once: Mutex::new(None),
         })
     }
 
@@ -92,6 +104,51 @@ impl Server {
         let path = parts.next().unwrap_or("");
         if path == "/me" {
             return ok(json!({ "id": *self.me.lock().unwrap() }));
+        }
+        if self
+            .fail_once
+            .lock()
+            .unwrap()
+            .take_if(|p| path.starts_with(p.as_str()))
+            .is_some()
+        {
+            return status(500);
+        }
+        if let Some(q) = path.strip_prefix("/me/playlists?") {
+            let rows: Vec<_> = self
+                .playlists
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(i, snap)| {
+                    json!({ "id": i, "name": "PL", "snapshot_id": snap,
+                        "owner": { "id": "user-a" }, "collaborative": false,
+                        "tracks": { "total": self.list_tracks.load(SeqCst) } })
+                })
+                .collect();
+            return paged(q, rows);
+        }
+        if let Some(q) = path.strip_prefix("/me/albums?") {
+            let rows: Vec<_> = self
+                .albums
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(i, at)| json!({ "added_at": at, "album": album_json(i) }))
+                .collect();
+            return paged(q, rows);
+        }
+        if let Some(rest) = path.strip_prefix("/playlists/") {
+            let q = rest.split_once("/items?").map(|(_, q)| q).unwrap_or("");
+            let rows: Vec<_> = (0..self.list_tracks.load(SeqCst))
+                .map(|i| json!({ "added_at": "x", "track": song_json(i) }))
+                .collect();
+            return paged(q, rows);
+        }
+        if let Some(rest) = path.strip_prefix("/albums/") {
+            let q = rest.split_once("/tracks?").map(|(_, q)| q).unwrap_or("");
+            let rows: Vec<_> = (0..self.list_tracks.load(SeqCst)).map(song_json).collect();
+            return paged(q, rows);
         }
         if let Some(q) = path.strip_prefix("/me/tracks?") {
             let n = self.tracks_requests.fetch_add(1, SeqCst) + 1;
@@ -141,6 +198,39 @@ impl Server {
         }
         status(404)
     }
+}
+
+fn song_json(i: u32) -> serde_json::Value {
+    json!({
+        "type": "track", "uri": uri(i), "name": format!("Song {i}"), "duration_ms": 1000,
+        "artists": [{ "name": "A", "uri": format!("spotify:artist:{}", id(i)) }],
+        "album": { "name": "Al", "uri": format!("spotify:album:{}", id(i)) }
+    })
+}
+
+fn album_json(album: &str) -> serde_json::Value {
+    json!({
+        "id": album, "name": "Alb", "total_tracks": 3, "album_type": "album",
+        "release_date": "2000-01-01",
+        "artists": [{ "name": "A", "uri": format!("spotify:artist:{}", id(1)) }]
+    })
+}
+
+/// A page of `rows` for the query `limit=..&offset=..`.
+fn paged(q: &str, rows: Vec<serde_json::Value>) -> Canned {
+    let param = |k: &str| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let (limit, offset) = (param("limit"), param("offset"));
+    let total = rows.len();
+    let items: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+    let more = offset + items.len() < total;
+    ok(
+        json!({ "items": items, "total": total, "next": if more { json!("x") } else { json!(null) } }),
+    )
 }
 
 struct Rig {
@@ -659,4 +749,417 @@ async fn a_head_sync_keeps_a_capped_list_at_the_cap() {
     let mut want = r.server.uris();
     want.truncate(cap as usize);
     assert_eq!(file, want);
+}
+
+// Step 3b: the other lists.
+
+const PL1: &str = "0000000000000000000PL1";
+const PL2: &str = "0000000000000000000PL2";
+const AL1: &str = "00000000000000000000A1";
+const AL2: &str = "00000000000000000000A2";
+
+fn entry(account: &str, stamp: Option<&str>, total: u32, fetched_at: u64, rows: Rows) -> Entry {
+    Entry {
+        account: account.to_owned(),
+        stamp: stamp.map(str::to_owned),
+        total,
+        fetched_at,
+        rows,
+    }
+}
+
+fn playlist(id: &str) -> Playlist {
+    Playlist {
+        id: id.to_owned(),
+        name: "PL".to_owned(),
+        readable: Readable::Readable,
+        track_count: Some(3),
+        images: vec![],
+    }
+}
+
+fn album(id: &str) -> Album {
+    Album {
+        id: id.to_owned(),
+        uri: format!("spotify:album:{id}"),
+        name: "Alb".to_owned(),
+        artist: "A".to_owned(),
+        track_count: Some(3),
+        images: vec![],
+        year: Some(2000),
+        artists: vec![EntityRef {
+            uri: format!("spotify:artist:{}", id_of(1)),
+            name: "A".to_owned(),
+        }],
+        kind: AlbumKind::Album,
+    }
+}
+
+fn id_of(i: u32) -> String {
+    id(i)
+}
+
+fn songs(n: u32) -> Rows {
+    Rows::Tracks(
+        (0..n)
+            .map(|i| TrackRow {
+                track: track(i),
+                added_at: None,
+            })
+            .collect(),
+    )
+}
+
+fn playlists_rows(list: &[(&str, &str)]) -> Rows {
+    Rows::Playlists(
+        list.iter()
+            .map(|(i, s)| PlaylistRow {
+                playlist: playlist(i),
+                snapshot: Some((*s).to_owned()),
+            })
+            .collect(),
+    )
+}
+
+fn albums_rows(list: &[(&str, &str)]) -> Rows {
+    Rows::Albums(
+        list.iter()
+            .map(|(i, at)| AlbumRow {
+                album: album(i),
+                added_at: Some((*at).to_owned()),
+            })
+            .collect(),
+    )
+}
+
+/// A folder holding the given entries as files (account `user-a`).
+fn dir_with(entries: Vec<(Key, Entry)>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("spotify-library"));
+    for (k, e) in entries {
+        assert!(store.save(&k, &e), "{k:?}");
+    }
+    dir
+}
+
+impl Rig {
+    fn requests(&self, part: &str) -> usize {
+        self.mock
+            .lines()
+            .iter()
+            .filter(|l| l.contains(part))
+            .count()
+    }
+
+    fn stored(&self, key: &Key) -> Option<Entry> {
+        Store::new(self.folder()).load(key)
+    }
+}
+
+fn server_with_lists() -> Arc<Server> {
+    let s = Server::new(0);
+    *s.playlists.lock().unwrap() = vec![(PL1.to_owned(), "snap-1".to_owned())];
+    *s.albums.lock().unwrap() = vec![(AL1.to_owned(), "at-1".to_owned())];
+    s
+}
+
+#[tokio::test]
+async fn complete_playlist_and_album_files_serve_with_no_request() {
+    let dir = dir_with(vec![
+        (
+            Key::Playlists,
+            entry(
+                "user-a",
+                None,
+                2,
+                1,
+                playlists_rows(&[(PL1, "snap-1"), (PL2, "snap-2")]),
+            ),
+        ),
+        (
+            Key::Albums,
+            entry("user-a", Some("at-1"), 1, 1, albums_rows(&[(AL1, "at-1")])),
+        ),
+    ]);
+    let r = rig_with(server_with_lists(), true, dir);
+    let pl = r.p.playlists(0).await.unwrap();
+    assert_eq!(
+        pl.items.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        [PL1, PL2]
+    );
+    assert_eq!((pl.total, pl.next_offset, pl.skipped), (Some(2), None, 0));
+    let al = r.p.albums(0).await.unwrap();
+    assert_eq!(al.items.len(), 1);
+    assert_eq!(al.items[0].id, AL1);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/me/playlists"), 0);
+    assert_eq!(r.requests("/me/albums"), 0);
+    // The account check's one `me()` aside, nothing was asked.
+    assert_eq!(r.mock.lines().len(), 1, "{:?}", r.mock.lines());
+}
+
+#[tokio::test]
+async fn a_playlist_serves_by_its_snapshot_in_the_playlists_entry() {
+    let list = |snap: &str| {
+        (
+            Key::Playlists,
+            entry("user-a", None, 1, 1, playlists_rows(&[(PL1, snap)])),
+        )
+    };
+    let tracks = (
+        Key::Playlist(PL1.to_owned()),
+        entry("user-a", Some("snap-1"), 3, 1, songs(3)),
+    );
+    // Equal snapshots: no request.
+    let r = rig_with(
+        server_with_lists(),
+        true,
+        dir_with(vec![list("snap-1"), tracks.clone()]),
+    );
+    let page = r.p.playlist_items(PL1, 0).await.unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert_eq!((page.total, page.next_offset), (Some(3), None));
+    r.cache.settle().await;
+    assert_eq!(r.requests("/playlists/"), 0);
+    // The playlist changed: the old rows are dropped, one request, the new entry is stored.
+    let r = rig_with(
+        server_with_lists(),
+        true,
+        dir_with(vec![list("snap-2"), tracks]),
+    );
+    r.server.list_tracks.store(2, SeqCst);
+    let page = r.p.playlist_items(PL1, 0).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/playlists/"), 1);
+    let e = r.stored(&Key::Playlist(PL1.to_owned())).unwrap();
+    assert_eq!(e.stamp.as_deref(), Some("snap-2"));
+    assert!(matches!(&e.rows, Rows::Tracks(t) if t.len() == 2));
+    // And it serves again with no request.
+    assert_eq!(r.p.playlist_items(PL1, 0).await.unwrap().items.len(), 2);
+    assert_eq!(r.requests("/playlists/"), 1);
+}
+
+#[tokio::test]
+async fn a_playlist_not_in_the_playlists_entry_is_never_cached() {
+    let dir = dir_with(vec![(
+        Key::Playlists,
+        entry("user-a", None, 1, 1, playlists_rows(&[(PL1, "snap-1")])),
+    )]);
+    let r = rig_with(server_with_lists(), true, dir);
+    for _ in 0..2 {
+        assert_eq!(r.p.playlist_items(PL2, 0).await.unwrap().items.len(), 3);
+        r.cache.settle().await;
+    }
+    assert_eq!(r.requests("/playlists/"), 2);
+    assert!(r.stored(&Key::Playlist(PL2.to_owned())).is_none());
+    // Without any playlists entry nothing is kept either.
+    let r = rig_with(server_with_lists(), true, tempfile::tempdir().unwrap());
+    r.p.playlist_items(PL1, 0).await.unwrap();
+    r.cache.settle().await;
+    assert!(r.stored(&Key::Playlist(PL1.to_owned())).is_none());
+}
+
+#[tokio::test]
+async fn a_stale_file_of_a_playlist_that_left_the_list_is_deleted() {
+    let dir = dir_with(vec![
+        (
+            Key::Playlists,
+            entry("user-a", None, 1, 1, playlists_rows(&[(PL1, "snap-1")])),
+        ),
+        (
+            Key::Playlist(PL2.to_owned()),
+            entry("user-a", Some("snap-9"), 3, 1, songs(3)),
+        ),
+    ]);
+    let r = rig_with(server_with_lists(), true, dir);
+    r.p.playlist_items(PL2, 0).await.unwrap();
+    r.cache.settle().await;
+    assert_eq!(r.requests("/playlists/"), 1);
+    assert!(r.stored(&Key::Playlist(PL2.to_owned())).is_none());
+}
+
+#[tokio::test]
+async fn an_albums_tracks_expire_after_thirty_days() {
+    const DAY: u64 = 24 * 60 * 60;
+    let t0 = 1_000_000u64;
+    let make = || {
+        dir_with(vec![(
+            Key::Album(AL1.to_owned()),
+            entry("user-a", None, 3, t0, songs(3)),
+        )])
+    };
+    let at = |days: u64| -> super::Clock { Arc::new(move || t0 + days * DAY) };
+    let r = rig_with(server_with_lists(), true, make());
+    r.cache.set_clock(at(29));
+    assert_eq!(r.p.album_tracks(AL1, 0).await.unwrap().items.len(), 3);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/albums/"), 0);
+
+    let r = rig_with(server_with_lists(), true, make());
+    r.cache.set_clock(at(31));
+    r.server.list_tracks.store(2, SeqCst);
+    assert_eq!(r.p.album_tracks(AL1, 0).await.unwrap().items.len(), 2);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/albums/"), 1);
+    // Replaced, stamped with the time of the fetch.
+    let e = r.stored(&Key::Album(AL1.to_owned())).unwrap();
+    assert_eq!(e.fetched_at, t0 + 31 * DAY);
+    assert_eq!(r.p.album_tracks(AL1, 0).await.unwrap().items.len(), 2);
+    assert_eq!(r.requests("/albums/"), 1);
+}
+
+#[tokio::test]
+async fn like_reads_answer_albums_from_the_saved_albums_list() {
+    let server = Server::new(120);
+    let dir = dir_with_file(&server, "user-a");
+    let store = Store::new(dir.path().join("spotify-library"));
+    assert!(store.save(
+        &Key::Albums,
+        &entry("user-a", Some("at-1"), 1, 1, albums_rows(&[(AL1, "at-1")]))
+    ));
+    let r = rig_with(server, true, dir);
+    let asked = [
+        format!("spotify:album:{AL1}"),
+        format!("spotify:album:{AL2}"),
+        uri(3),
+    ];
+    assert_eq!(r.p.liked(&asked).await.unwrap(), [true, false, true]);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/me/library/contains"), 0);
+    // A saved-albums list that is not complete leaves albums to the network, as before.
+    let server = Server::new(120);
+    let dir = dir_with_file(&server, "user-a");
+    let r = rig_with(server, true, dir);
+    assert_eq!(r.p.liked(&asked).await.unwrap(), [true, true, true]);
+    assert_eq!(r.requests("/me/library/contains"), 1);
+    let last = r.mock.lines().last().cloned().unwrap();
+    assert!(!last.contains("track"), "{last}");
+}
+
+#[tokio::test]
+async fn saving_or_removing_an_album_drops_the_saved_albums_list() {
+    let dir = dir_with(vec![(
+        Key::Albums,
+        entry("user-a", Some("at-9"), 1, 1, albums_rows(&[(AL2, "at-9")])),
+    )]);
+    let r = rig_with(server_with_lists(), true, dir);
+    // Served from the file: no request.
+    assert_eq!(r.p.albums(0).await.unwrap().items[0].id, AL2);
+    assert_eq!(r.requests("/me/albums"), 0);
+    r.p.set_liked(&format!("spotify:album:{AL2}"), false)
+        .await
+        .unwrap();
+    r.cache.settle().await;
+    assert!(!r.folder().join("albums.json").exists());
+    // The next first page reloads from the network and fills the entry again.
+    let al = r.p.albums(0).await.unwrap();
+    assert_eq!(al.items[0].id, AL1);
+    r.cache.settle().await;
+    assert_eq!(r.requests("/me/albums"), 1);
+    assert_eq!(r.requests("DELETE /me/library"), 1);
+    let e = r.stored(&Key::Albums).unwrap();
+    assert_eq!(e.stamp.as_deref(), Some("at-1"));
+    // A like of a track leaves it alone.
+    r.p.set_liked(&uri(1), true).await.unwrap();
+    r.cache.settle().await;
+    assert!(r.folder().join("albums.json").exists());
+}
+
+#[tokio::test]
+async fn pages_fetched_in_order_are_kept_and_the_finished_list_is_written() {
+    let r = rig_with(server_with_lists(), true, tempfile::tempdir().unwrap());
+    r.server.list_tracks.store(120, SeqCst);
+    // The playlists list first: one page, so it is complete and written with its snapshots.
+    let pl = r.p.playlists(0).await.unwrap();
+    assert_eq!(pl.items.len(), 1);
+    r.cache.settle().await;
+    let e = r.stored(&Key::Playlists).unwrap();
+    assert!(matches!(&e.rows, Rows::Playlists(p) if p[0].snapshot.as_deref() == Some("snap-1")));
+    // A playlist of 120 tracks: 3 pages of 50.
+    assert_eq!(r.p.playlist_items(PL1, 0).await.unwrap().items.len(), 50);
+    assert_eq!(r.requests("/playlists/"), 1);
+    // The same page again: from memory.
+    assert_eq!(r.p.playlist_items(PL1, 0).await.unwrap().items.len(), 50);
+    assert_eq!(r.requests("/playlists/"), 1);
+    // Not the next page: the network, kept nowhere.
+    assert_eq!(r.p.playlist_items(PL1, 100).await.unwrap().items.len(), 20);
+    assert_eq!(r.requests("/playlists/"), 2);
+    r.cache.settle().await;
+    assert!(r.stored(&Key::Playlist(PL1.to_owned())).is_none());
+    assert_eq!(r.p.playlist_items(PL1, 50).await.unwrap().items.len(), 50);
+    assert_eq!(r.p.playlist_items(PL1, 100).await.unwrap().items.len(), 20);
+    assert_eq!(r.requests("/playlists/"), 4);
+    r.cache.settle().await;
+    let e = r.stored(&Key::Playlist(PL1.to_owned())).unwrap();
+    assert_eq!(e.stamp.as_deref(), Some("snap-1"));
+    assert!(matches!(&e.rows, Rows::Tracks(t) if t.len() == 120));
+    // Complete: one page of all 120, no request.
+    let all = r.p.playlist_items(PL1, 0).await.unwrap();
+    assert_eq!(
+        (all.items.len(), all.total, all.next_offset),
+        (120, Some(120), None)
+    );
+    assert_eq!(r.requests("/playlists/"), 4);
+}
+
+#[tokio::test]
+async fn an_error_is_returned_and_nothing_is_kept() {
+    let r = rig_with(server_with_lists(), true, tempfile::tempdir().unwrap());
+    *r.server.fail_once.lock().unwrap() = Some("/me/albums".to_owned());
+    let e = r.p.albums(0).await.unwrap_err();
+    assert_eq!(e.kind, LibErrorKind::Http);
+    r.cache.settle().await;
+    assert!(!r.folder().join("albums.json").exists());
+    assert_eq!(r.p.albums(0).await.unwrap().items.len(), 1);
+    r.cache.settle().await;
+    assert!(r.folder().join("albums.json").exists());
+    assert_eq!(r.requests("/me/albums"), 2);
+}
+
+#[tokio::test]
+async fn the_other_lists_follow_the_login_and_the_account() {
+    let files = || {
+        vec![
+            (
+                Key::Playlists,
+                entry("user-a", None, 1, 1, playlists_rows(&[(PL1, "snap-1")])),
+            ),
+            (
+                Key::Albums,
+                entry("user-a", Some("at-1"), 1, 1, albums_rows(&[(AL1, "at-1")])),
+            ),
+        ]
+    };
+    // No stored login: nothing is served, the call fails as today.
+    let r = rig_with(server_with_lists(), false, dir_with(files()));
+    assert_eq!(
+        r.p.playlists(0).await.unwrap_err().kind,
+        LibErrorKind::WebNotLoggedIn
+    );
+    assert_eq!(
+        r.p.albums(0).await.unwrap_err().kind,
+        LibErrorKind::WebNotLoggedIn
+    );
+    assert_eq!(r.mock.lines().len(), 0);
+    // A logout empties the folder and nothing serves afterwards.
+    let r = rig_with(server_with_lists(), true, dir_with(files()));
+    assert_eq!(r.p.albums(0).await.unwrap().items.len(), 1);
+    r.p.logout(STEP_WEB).await.unwrap();
+    r.cache.settle().await;
+    assert!(!r.folder().join("albums.json").exists());
+    assert!(!r.folder().join("playlists.json").exists());
+    assert_eq!(
+        r.p.albums(0).await.unwrap_err().kind,
+        LibErrorKind::WebNotLoggedIn
+    );
+    // Another account's files, with only a list (no Liked) on disk: cleared once.
+    let server = server_with_lists();
+    *server.me.lock().unwrap() = "user-b".to_owned();
+    let mut r = rig_with(server, true, dir_with(files()));
+    assert_eq!(r.p.albums(0).await.unwrap().items.len(), 1);
+    r.cache.settle().await;
+    assert!(!r.folder().join("albums.json").exists());
+    assert!(!r.folder().join("playlists.json").exists());
+    assert_eq!(r.changes(), 1);
 }

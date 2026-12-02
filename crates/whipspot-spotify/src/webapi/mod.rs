@@ -300,6 +300,20 @@ impl WebApi {
 
     /// One page of the user's playlists (the synthetic "Liked Songs" entry is the UI's).
     pub async fn playlists(&self, offset: u32) -> Result<PlaylistPage, Error> {
+        let p = self.playlists_stamped(offset).await?;
+        Ok(PlaylistPage {
+            items: p.items.into_iter().map(|(pl, _)| pl).collect(),
+            skipped: p.skipped,
+            next_offset: p.next_offset,
+            total: p.total,
+        })
+    }
+
+    /// [`WebApi::playlists`] with each playlist's `snapshot_id` (the library cache's walks).
+    pub(crate) async fn playlists_stamped(
+        &self,
+        offset: u32,
+    ) -> Result<model::StampedPlaylistPage, Error> {
         check_offset(offset, LIBRARY_MAX_ROWS)?;
         let me = self.me().await?;
         let v = self
@@ -308,7 +322,7 @@ impl WebApi {
                 Forbidden::AccessDenied,
             )
             .await?;
-        model::parse_playlist_page(&v, offset, &me)
+        model::parse_playlist_page_stamped(&v, offset, &me)
             .map_err(|UnexpectedShape| Error::UnexpectedShape)
     }
 
@@ -373,6 +387,20 @@ impl WebApi {
 
     /// One page of the user's saved albums (`user-library-read`).
     pub async fn saved_albums(&self, offset: u32) -> Result<AlbumPage, Error> {
+        let p = self.saved_albums_stamped(offset).await?;
+        Ok(AlbumPage {
+            items: p.items.into_iter().map(|(a, _)| a).collect(),
+            skipped: p.skipped,
+            next_offset: p.next_offset,
+            total: p.total,
+        })
+    }
+
+    /// [`WebApi::saved_albums`] with each entry's `added_at` (the library cache's walks).
+    pub(crate) async fn saved_albums_stamped(
+        &self,
+        offset: u32,
+    ) -> Result<model::StampedAlbumPage, Error> {
         check_offset(offset, LIBRARY_MAX_ROWS)?;
         let v = self
             .get(
@@ -380,7 +408,8 @@ impl WebApi {
                 Forbidden::AccessDenied,
             )
             .await?;
-        model::parse_album_page(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
+        model::parse_album_page_stamped(&v, offset)
+            .map_err(|UnexpectedShape| Error::UnexpectedShape)
     }
 
     /// One page of an album's tracks. `id` is validated before it reaches a URL path. The tracks

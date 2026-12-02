@@ -377,12 +377,47 @@ pub fn parse_playlist_page(
     playlist_page(page, offset, me, LIBRARY_MAX_ROWS)
 }
 
+/// A page of the user's playlists with each playlist's `snapshot_id`, which the library cache
+/// keys a playlist's tracks by (liked-cache). Same rows as [`PlaylistPage`], in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedPlaylistPage {
+    pub items: Vec<(Playlist, Option<String>)>,
+    pub skipped: u32,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+}
+
+/// Parse `/me/playlists` keeping each playlist's `snapshot_id`: the fingerprint's own reading of
+/// it ([`stamp`], capped), `None` when missing or empty.
+pub fn parse_playlist_page_stamped(
+    page: &Value,
+    offset: u32,
+    me: &str,
+) -> Result<StampedPlaylistPage, UnexpectedShape> {
+    playlist_page_stamped(page, offset, me, LIBRARY_MAX_ROWS)
+}
+
 fn playlist_page(
     page: &Value,
     offset: u32,
     me: &str,
     cap: u32,
 ) -> Result<PlaylistPage, UnexpectedShape> {
+    let p = playlist_page_stamped(page, offset, me, cap)?;
+    Ok(PlaylistPage {
+        items: p.items.into_iter().map(|(pl, _)| pl).collect(),
+        skipped: p.skipped,
+        next_offset: p.next_offset,
+        total: p.total,
+    })
+}
+
+fn playlist_page_stamped(
+    page: &Value,
+    offset: u32,
+    me: &str,
+    cap: u32,
+) -> Result<StampedPlaylistPage, UnexpectedShape> {
     let Frame {
         entries,
         next_offset,
@@ -403,15 +438,19 @@ fn playlist_page(
         // Spotify's migration renames `tracks` to `items` in places; accept either, cosmetic only.
         let track_count = as_u32(e.get("tracks").and_then(|t| t.get("total")))
             .or_else(|| as_u32(e.get("items").and_then(|t| t.get("total"))));
-        items.push(Playlist {
-            id: id.to_owned(),
-            name: text(e.get("name")),
-            readable: predict_readable(e, me),
-            track_count,
-            images: parse_images(e.get("images")),
-        });
+        let snapshot = Some(stamp(e.get("snapshot_id"))).filter(|s| !s.is_empty());
+        items.push((
+            Playlist {
+                id: id.to_owned(),
+                name: text(e.get("name")),
+                readable: predict_readable(e, me),
+                track_count,
+                images: parse_images(e.get("images")),
+            },
+            snapshot,
+        ));
     }
-    Ok(PlaylistPage {
+    Ok(StampedPlaylistPage {
         items,
         skipped,
         next_offset,
@@ -453,6 +492,30 @@ fn parse_album(album: &Value) -> Option<Album> {
 /// `/me/albums`: entries are `{added_at, album: {id, name, artists, total_tracks}}`. An entry
 /// without an `album` object or with a bad id is skipped and counted.
 pub fn parse_album_page(page: &Value, offset: u32) -> Result<AlbumPage, UnexpectedShape> {
+    let p = parse_album_page_stamped(page, offset)?;
+    Ok(AlbumPage {
+        items: p.items.into_iter().map(|(a, _)| a).collect(),
+        skipped: p.skipped,
+        next_offset: p.next_offset,
+        total: p.total,
+    })
+}
+
+/// A page of saved albums with each entry's `added_at` (the library cache's version stamp of the
+/// list). Same rows as [`AlbumPage`], in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedAlbumPage {
+    pub items: Vec<(Album, Option<String>)>,
+    pub skipped: u32,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+}
+
+/// Parse `/me/albums` keeping each entry's `added_at` (capped like a stamp).
+pub fn parse_album_page_stamped(
+    page: &Value,
+    offset: u32,
+) -> Result<StampedAlbumPage, UnexpectedShape> {
     let Frame {
         entries,
         next_offset,
@@ -467,11 +530,17 @@ pub fn parse_album_page(page: &Value, offset: u32) -> Result<AlbumPage, Unexpect
             .filter(|a| a.is_object())
             .and_then(parse_album)
         {
-            Some(a) => items.push(a),
+            Some(a) => {
+                let added = e
+                    .get("added_at")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(MAX_STAMP_CHARS).collect());
+                items.push((a, added));
+            }
             None => skipped += 1,
         }
     }
-    Ok(AlbumPage {
+    Ok(StampedAlbumPage {
         items,
         skipped,
         next_offset,
@@ -1174,6 +1243,54 @@ mod tests {
         assert_eq!(y(json!("١٩٩٩")), None);
         assert_eq!(y(json!(1999)), None);
         assert_eq!(parse_year(None), None);
+    }
+
+    /// liked-cache R2-2: the playlists page keeps each `snapshot_id` as the fingerprint reads it.
+    #[test]
+    fn stamped_pages_keep_snapshots_and_added_at() {
+        let p = page(
+            vec![
+                json!({"id": A, "name": "One", "snapshot_id": "snap-a"}),
+                json!({"id": B, "name": "Two"}),
+                json!({"id": "", "snapshot_id": "x"}),
+            ],
+            Value::Null,
+        );
+        let s = parse_playlist_page_stamped(&p, 0, "me").unwrap();
+        let snaps: Vec<_> = s
+            .items
+            .iter()
+            .map(|(pl, sn)| (pl.id.as_str(), sn.as_deref()))
+            .collect();
+        assert_eq!(snaps, [(A, Some("snap-a")), (B, None)]);
+        assert_eq!(s.skipped, 1);
+        // The plain page is the same rows without the stamps.
+        let plain = parse_playlist_page(&p, 0, "me").unwrap();
+        assert_eq!(
+            plain.items,
+            s.items.iter().map(|(pl, _)| pl.clone()).collect::<Vec<_>>()
+        );
+        // The fingerprint's own stamp for the same entry.
+        let (stamps, _) = parse_playlist_stamps(&p, 0).unwrap();
+        assert_eq!(stamps[0], (A.to_owned(), "snap-a".to_owned()));
+
+        let p = page(
+            vec![
+                json!({"added_at": "2020-01-02", "album": {"id": A, "name": "Al"}}),
+                json!({"album": {"id": B, "name": "No stamp"}}),
+                json!({"added_at": "x", "album": {"id": "bad"}}),
+            ],
+            Value::Null,
+        );
+        let s = parse_album_page_stamped(&p, 0).unwrap();
+        let at: Vec<_> = s
+            .items
+            .iter()
+            .map(|(a, at)| (a.id.as_str(), at.as_deref()))
+            .collect();
+        assert_eq!(at, [(A, Some("2020-01-02")), (B, None)]);
+        assert_eq!(s.skipped, 1);
+        assert_eq!(parse_album_page(&p, 0).unwrap().items.len(), 2);
     }
 
     /// I4
