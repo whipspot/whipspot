@@ -43,20 +43,36 @@ fn logged<T>(
     })
 }
 
+impl SpotifyProvider {
+    /// A `WebNotLoggedIn` means the stored Web login is gone: the library cache is cleared.
+    async fn seen<T>(&self, r: Result<T, webapi::Error>) -> Result<T, webapi::Error> {
+        if let (Err(webapi::Error::WebNotLoggedIn), Some(c)) = (&r, &self.cache) {
+            c.clear().await;
+        }
+        r
+    }
+}
+
 impl Library for SpotifyProvider {
     fn playlists(&self, offset: u32) -> BoxFuture<'_, Result<PlaylistPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.playlists(offset).await, || {
-                format!("playlists offset {offset}")
-            })
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
+            let r = match &self.cache {
+                Some(c) => c.playlists(offset).await,
+                None => self.api.playlists(offset).await,
+            };
+            logged(r, || format!("playlists offset {offset}"))
         })
     }
 
     fn liked_tracks(&self, offset: u32) -> BoxFuture<'_, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.liked_tracks(offset).await, || {
-                format!("liked tracks offset {offset}")
-            })
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
+            let r = match &self.cache {
+                Some(c) => c.liked_tracks(offset).await,
+                None => self.api.liked_tracks(offset).await,
+            };
+            logged(r, || format!("liked tracks offset {offset}"))
         })
     }
 
@@ -66,17 +82,21 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.playlist_items(id, offset).await, || {
-                format!("playlist {id} items offset {offset}")
-            })
+            let r = match &self.cache {
+                Some(c) => c.playlist_items(id, offset).await,
+                None => self.api.playlist_items(id, offset).await,
+            };
+            logged(r, || format!("playlist {id} items offset {offset}"))
         })
     }
 
     fn albums(&self, offset: u32) -> BoxFuture<'_, Result<AlbumPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.saved_albums(offset).await, || {
-                format!("saved albums offset {offset}")
-            })
+            let r = match &self.cache {
+                Some(c) => c.saved_albums(offset).await,
+                None => self.api.saved_albums(offset).await,
+            };
+            logged(r, || format!("saved albums offset {offset}"))
         })
     }
 
@@ -86,9 +106,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.album_tracks(id, offset).await, || {
-                format!("album {id} tracks offset {offset}")
-            })
+            let r = match &self.cache {
+                Some(c) => c.album_tracks(id, offset).await,
+                None => self.api.album_tracks(id, offset).await,
+            };
+            logged(r, || format!("album {id} tracks offset {offset}"))
         })
     }
 
@@ -98,9 +120,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.search_tracks(query, offset).await, || {
-                format!("search offset {offset}")
-            })
+            let r = match &self.cache {
+                Some(c) => c.search_tracks(query, offset).await,
+                None => self.api.search_tracks(query, offset).await,
+            };
+            logged(self.seen(r).await, || format!("search offset {offset}"))
         })
     }
 
@@ -110,7 +134,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.search_albums(query, offset).await, || {
+            let r = match &self.cache {
+                Some(c) => c.search_albums(query, offset).await,
+                None => self.api.search_albums(query, offset).await,
+            };
+            logged(self.seen(r).await, || {
                 format!("album search offset {offset}")
             })
         })
@@ -122,7 +150,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.search_playlists(query, offset).await, || {
+            let r = match &self.cache {
+                Some(c) => c.search_playlists(query, offset).await,
+                None => self.api.search_playlists(query, offset).await,
+            };
+            logged(self.seen(r).await, || {
                 format!("playlist search offset {offset}")
             })
         })
@@ -130,9 +162,12 @@ impl Library for SpotifyProvider {
 
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.liked(uris).await, || {
-                format!("liked check of {} uris", uris.len())
-            })
+            // The cache clears itself on `WebNotLoggedIn`; without one `seen` has nothing to do.
+            let r = match &self.cache {
+                Some(c) => c.liked(uris).await,
+                None => self.api.liked(uris).await,
+            };
+            logged(r, || format!("liked check of {} uris", uris.len()))
         })
     }
 
@@ -142,9 +177,13 @@ impl Library for SpotifyProvider {
         liked: bool,
     ) -> BoxFuture<'a, Result<(), LibraryError>> {
         Box::pin(async move {
-            logged(self.api.set_liked(uri, liked).await, || {
-                format!("set liked {uri} {liked}")
-            })
+            let r = self.api.set_liked(uri, liked).await;
+            if r.is_ok()
+                && let Some(c) = &self.cache
+            {
+                c.after_set_saved(uri, liked).await;
+            }
+            logged(self.seen(r).await, || format!("set liked {uri} {liked}"))
         })
     }
 
@@ -153,11 +192,23 @@ impl Library for SpotifyProvider {
     }
 
     fn artist<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<ArtistPage, LibraryError>> {
-        Box::pin(async move { logged(self.api.artist_page(uri).await, || format!("artist {uri}")) })
+        Box::pin(async move {
+            let r = match &self.cache {
+                Some(c) => c.artist_page(uri).await,
+                None => self.api.artist_page(uri).await,
+            };
+            logged(self.seen(r).await, || format!("artist {uri}"))
+        })
     }
 
     fn album<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<AlbumDetail, LibraryError>> {
-        Box::pin(async move { logged(self.api.album(uri).await, || format!("album {uri}")) })
+        Box::pin(async move {
+            let r = match &self.cache {
+                Some(c) => c.album(uri).await,
+                None => self.api.album(uri).await,
+            };
+            logged(self.seen(r).await, || format!("album {uri}"))
+        })
     }
 
     fn artist_releases<'a>(
@@ -167,7 +218,11 @@ impl Library for SpotifyProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
         Box::pin(async move {
-            logged(self.api.artist_releases(uri, group, offset).await, || {
+            let r = match &self.cache {
+                Some(c) => c.artist_releases(uri, group, offset).await,
+                None => self.api.artist_releases(uri, group, offset).await,
+            };
+            logged(self.seen(r).await, || {
                 format!("artist {uri} releases {group:?} offset {offset}")
             })
         })

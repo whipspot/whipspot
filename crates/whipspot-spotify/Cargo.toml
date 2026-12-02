@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"
 
 [dev-dependencies]
 whipspot-testkit = { path = "../whipspot-testkit" }
+tempfile = "3"
 # Paused time for the Connect supervisor's backoff tests.
 tokio = { version = "1", features = ["test-util"] }
 

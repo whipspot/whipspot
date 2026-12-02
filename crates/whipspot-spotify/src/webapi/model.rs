@@ -11,8 +11,13 @@ use crate::uri::{album_uri_id, artist_uri_id, is_spotify_id, parse_track_uri};
 
 /// Longest string kept for a name, artist or album.
 pub const MAX_TEXT_CHARS: usize = 200;
-/// Rows loaded per source are capped here; paging stops and the page says `truncated`.
+/// Rows loaded per artist-releases list are capped here; paging stops and the page says
+/// `truncated`.
 pub const MAX_ROWS: u32 = 2000;
+/// The same cap for the user's own library lists (liked songs, playlists, saved albums, the
+/// tracks of a playlist or an album): with the on-disk cache a long walk is a one-time paced cost
+/// (D6 of liked-cache).
+pub const LIBRARY_MAX_ROWS: u32 = 10_000;
 /// Spotify serves a search only up to this offset + limit.
 pub const SEARCH_MAX_ROWS: u32 = 1000;
 
@@ -41,9 +46,9 @@ fn text(v: Option<&Value>) -> String {
 }
 
 /// Longest image URL kept (NetArt re-checks every URL; this is a prefilter).
-const MAX_IMAGE_URL_BYTES: usize = 2048;
+pub(crate) const MAX_IMAGE_URL_BYTES: usize = 2048;
 /// Largest image side kept as known; a bigger or non-integer value becomes unknown.
-const MAX_IMAGE_SIDE: u64 = 10_000;
+pub(crate) const MAX_IMAGE_SIDE: u64 = 10_000;
 
 fn image_side(v: Option<&Value>) -> Option<u32> {
     v.and_then(Value::as_u64)
@@ -196,7 +201,9 @@ struct Frame<'a> {
     truncated: bool,
 }
 
-fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
+/// The shared page rules; `cap` is the first offset the list never reaches ([`LIBRARY_MAX_ROWS`],
+/// [`MAX_ROWS`] or [`SEARCH_MAX_ROWS`]).
+fn page_frame(page: &Value, offset: u32, cap: u32) -> Result<Frame<'_>, UnexpectedShape> {
     let items = page
         .get("items")
         .and_then(Value::as_array)
@@ -208,10 +215,10 @@ fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
     let candidate = offset.saturating_add(raw);
     // An empty page that claims more would loop forever.
     let next = (has_more && raw > 0).then_some(candidate);
-    let truncated = next.is_some_and(|n| n >= MAX_ROWS);
+    let truncated = next.is_some_and(|n| n >= cap);
     Ok(Frame {
         entries: items,
-        next_offset: next.filter(|n| *n < MAX_ROWS),
+        next_offset: next.filter(|n| *n < cap),
         total: as_u32(page.get("total")),
         truncated,
     })
@@ -219,25 +226,62 @@ fn page_frame(page: &Value, offset: u32) -> Result<Frame<'_>, UnexpectedShape> {
 
 /// Parse a page of playlist items or liked songs (`item` / `track` keys both accepted).
 pub fn parse_track_page(page: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
-    parse_tracks(page, offset, entry_object)
+    parse_tracks(page, offset, LIBRARY_MAX_ROWS, entry_object)
+}
+
+/// A page of liked songs with each entry's `added_at` (the cache's merge key, D4 of
+/// liked-cache): one slot per entry of the page, in order, `None` where the entry was skipped (the
+/// same rules as [`parse_track_page`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikedPage {
+    pub entries: Vec<Option<(Track, Option<String>)>>,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+    pub truncated: bool,
+}
+
+/// Parse a page of `/me/tracks` keeping each entry's `added_at` (capped like a stamp).
+pub fn parse_liked_page(page: &Value, offset: u32) -> Result<LikedPage, UnexpectedShape> {
+    let Frame {
+        entries,
+        next_offset,
+        total,
+        truncated,
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
+    let entries = entries
+        .iter()
+        .map(|e| {
+            let track = entry_object(e).and_then(parse_track)?;
+            let added = e
+                .get("added_at")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(MAX_STAMP_CHARS).collect());
+            Some((track, added))
+        })
+        .collect();
+    Ok(LikedPage {
+        entries,
+        next_offset,
+        total,
+        truncated,
+    })
 }
 
 /// Parse a page whose entries are track objects themselves (`/albums/{id}/tracks`). A simplified
 /// track has no `album` object, so `album` comes back empty; the caller knows the album.
 pub fn parse_album_tracks_page(page: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
-    parse_tracks(page, offset, |e| e.is_object().then_some(e))
+    parse_tracks(page, offset, LIBRARY_MAX_ROWS, |e| {
+        e.is_object().then_some(e)
+    })
 }
 
 /// Parse `/search?type=track`: the page is the response's `tracks` object, entries are tracks.
 /// Spotify serves at most [`SEARCH_MAX_ROWS`] results for a query, so paging stops there.
 pub fn parse_search_page(resp: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {
     let page = resp.get("tracks").ok_or(UnexpectedShape)?;
-    let mut r = parse_tracks(page, offset, |e| e.is_object().then_some(e))?;
-    if r.next_offset.is_some_and(|n| n >= SEARCH_MAX_ROWS) {
-        r.next_offset = None;
-        r.truncated = true;
-    }
-    Ok(r)
+    parse_tracks(page, offset, SEARCH_MAX_ROWS, |e| {
+        e.is_object().then_some(e)
+    })
 }
 
 /// Parse `/search?type=album`: the page is the response's `albums` object, entries are album
@@ -250,7 +294,7 @@ pub fn parse_search_albums(resp: &Value, offset: u32) -> Result<AlbumPage, Unexp
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, SEARCH_MAX_ROWS)?;
     let mut items: Vec<Album> = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -262,7 +306,7 @@ pub fn parse_search_albums(resp: &Value, offset: u32) -> Result<AlbumPage, Unexp
     Ok(AlbumPage {
         items,
         skipped,
-        next_offset: next_offset.filter(|n| *n < SEARCH_MAX_ROWS),
+        next_offset,
         total,
     })
 }
@@ -276,14 +320,13 @@ pub fn parse_search_playlists(
     me: &str,
 ) -> Result<PlaylistPage, UnexpectedShape> {
     let page = resp.get("playlists").ok_or(UnexpectedShape)?;
-    let mut r = parse_playlist_page(page, offset, me)?;
-    r.next_offset = r.next_offset.filter(|n| *n < SEARCH_MAX_ROWS);
-    Ok(r)
+    playlist_page(page, offset, me, SEARCH_MAX_ROWS)
 }
 
 fn parse_tracks(
     page: &Value,
     offset: u32,
+    cap: u32,
     object: impl Fn(&Value) -> Option<&Value>,
 ) -> Result<TrackPage, UnexpectedShape> {
     let Frame {
@@ -291,7 +334,7 @@ fn parse_tracks(
         next_offset,
         total,
         truncated,
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, cap)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -331,12 +374,58 @@ pub fn parse_playlist_page(
     offset: u32,
     me: &str,
 ) -> Result<PlaylistPage, UnexpectedShape> {
+    playlist_page(page, offset, me, LIBRARY_MAX_ROWS)
+}
+
+/// A page of the user's playlists with each playlist's `snapshot_id`, which the library cache
+/// keys a playlist's tracks by (liked-cache). Same rows as [`PlaylistPage`], in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedPlaylistPage {
+    pub items: Vec<(Playlist, Option<String>)>,
+    pub skipped: u32,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+    /// The row cap stopped the list here.
+    pub truncated: bool,
+}
+
+/// Parse `/me/playlists` keeping each playlist's `snapshot_id`: the fingerprint's own reading of
+/// it ([`stamp`], capped), `None` when missing or empty.
+pub fn parse_playlist_page_stamped(
+    page: &Value,
+    offset: u32,
+    me: &str,
+) -> Result<StampedPlaylistPage, UnexpectedShape> {
+    playlist_page_stamped(page, offset, me, LIBRARY_MAX_ROWS)
+}
+
+fn playlist_page(
+    page: &Value,
+    offset: u32,
+    me: &str,
+    cap: u32,
+) -> Result<PlaylistPage, UnexpectedShape> {
+    let p = playlist_page_stamped(page, offset, me, cap)?;
+    Ok(PlaylistPage {
+        items: p.items.into_iter().map(|(pl, _)| pl).collect(),
+        skipped: p.skipped,
+        next_offset: p.next_offset,
+        total: p.total,
+    })
+}
+
+fn playlist_page_stamped(
+    page: &Value,
+    offset: u32,
+    me: &str,
+    cap: u32,
+) -> Result<StampedPlaylistPage, UnexpectedShape> {
     let Frame {
         entries,
         next_offset,
         total,
-        ..
-    } = page_frame(page, offset)?;
+        truncated,
+    } = page_frame(page, offset, cap)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -351,19 +440,24 @@ pub fn parse_playlist_page(
         // Spotify's migration renames `tracks` to `items` in places; accept either, cosmetic only.
         let track_count = as_u32(e.get("tracks").and_then(|t| t.get("total")))
             .or_else(|| as_u32(e.get("items").and_then(|t| t.get("total"))));
-        items.push(Playlist {
-            id: id.to_owned(),
-            name: text(e.get("name")),
-            readable: predict_readable(e, me),
-            track_count,
-            images: parse_images(e.get("images")),
-        });
+        let snapshot = Some(stamp(e.get("snapshot_id"))).filter(|s| !s.is_empty());
+        items.push((
+            Playlist {
+                id: id.to_owned(),
+                name: text(e.get("name")),
+                readable: predict_readable(e, me),
+                track_count,
+                images: parse_images(e.get("images")),
+            },
+            snapshot,
+        ));
     }
-    Ok(PlaylistPage {
+    Ok(StampedPlaylistPage {
         items,
         skipped,
         next_offset,
         total,
+        truncated,
     })
 }
 
@@ -401,12 +495,36 @@ fn parse_album(album: &Value) -> Option<Album> {
 /// `/me/albums`: entries are `{added_at, album: {id, name, artists, total_tracks}}`. An entry
 /// without an `album` object or with a bad id is skipped and counted.
 pub fn parse_album_page(page: &Value, offset: u32) -> Result<AlbumPage, UnexpectedShape> {
+    let p = parse_album_page_stamped(page, offset)?;
+    Ok(AlbumPage {
+        items: p.items.into_iter().map(|(a, _)| a).collect(),
+        skipped: p.skipped,
+        next_offset: p.next_offset,
+        total: p.total,
+    })
+}
+
+/// A page of saved albums with each entry's `added_at` (the library cache's version stamp of the
+/// list). Same rows as [`AlbumPage`], in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedAlbumPage {
+    pub items: Vec<(Album, Option<String>)>,
+    pub skipped: u32,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+}
+
+/// Parse `/me/albums` keeping each entry's `added_at` (capped like a stamp).
+pub fn parse_album_page_stamped(
+    page: &Value,
+    offset: u32,
+) -> Result<StampedAlbumPage, UnexpectedShape> {
     let Frame {
         entries,
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -415,11 +533,17 @@ pub fn parse_album_page(page: &Value, offset: u32) -> Result<AlbumPage, Unexpect
             .filter(|a| a.is_object())
             .and_then(parse_album)
         {
-            Some(a) => items.push(a),
+            Some(a) => {
+                let added = e
+                    .get("added_at")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(MAX_STAMP_CHARS).collect());
+                items.push((a, added));
+            }
             None => skipped += 1,
         }
     }
-    Ok(AlbumPage {
+    Ok(StampedAlbumPage {
         items,
         skipped,
         next_offset,
@@ -481,7 +605,7 @@ pub fn parse_releases_page(
         next_offset,
         total,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, MAX_ROWS)?;
     let mut items: Vec<Album> = Vec::new();
     let mut skipped = 0u32;
     for e in entries {
@@ -533,7 +657,7 @@ pub fn parse_album_detail(v: &Value, uri: &str) -> Result<AlbumDetail, Unexpecte
         .filter(|t| t.is_object())
         .or_else(|| v.get("items").filter(|i| i.is_object()))
         .ok_or(UnexpectedShape)?;
-    let mut tracks = parse_tracks(page, 0, |e| e.is_object().then_some(e))?;
+    let mut tracks = parse_tracks(page, 0, LIBRARY_MAX_ROWS, |e| e.is_object().then_some(e))?;
     let link = EntityRef {
         uri: album.uri.clone(),
         name: album.name.clone(),
@@ -559,22 +683,33 @@ pub fn parse_popular(resp: &Value, artist_uri: &str) -> Result<Vec<Track>, Unexp
         .collect())
 }
 
-/// What a look at the user's library compares: the playlists' version stamps and the liked
-/// songs' total and newest `added_at`. Opaque strings, kept only to be compared (never shown).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a look at the user's library compares: the playlists' version stamps and rows, the liked
+/// songs' total and newest `added_at`, and the saved albums' the same. Opaque strings, kept only
+/// to be compared (never shown); the rows also replace the library cache's playlists list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fingerprint {
     /// `(playlist id, snapshot_id)`, sorted by id; an entry with a bad id is left out.
     pub playlists: Vec<PlaylistStamp>,
+    /// The playlists as [`parse_playlist_page_stamped`] reads them, in Spotify's order (P3 of
+    /// liked-cache: a rename or a new cover keeps the snapshot but changes the row).
+    pub playlist_rows: Vec<(Playlist, Option<String>)>,
+    /// Spotify's total of the playlists list (its last page's, else rows plus skipped entries).
+    pub playlists_total: u32,
+    /// The pages reached the end of the list (not stopped by the page bound or the row cap).
+    pub playlists_complete: bool,
     pub liked_total: u32,
     /// The `added_at` of the newest liked song; `None` when there is none.
     pub liked_newest: Option<String>,
+    /// The saved albums' total and the newest one's `added_at` (`/me/albums?limit=1`).
+    pub albums_total: u32,
+    pub albums_newest: Option<String>,
 }
 
 /// `(playlist id, snapshot_id)`.
 pub type PlaylistStamp = (String, String);
 
 /// Longest stamp kept (a `snapshot_id` is about 60 characters).
-const MAX_STAMP_CHARS: usize = 128;
+pub(crate) const MAX_STAMP_CHARS: usize = 128;
 
 fn stamp(v: Option<&Value>) -> String {
     v.and_then(Value::as_str)
@@ -593,7 +728,7 @@ pub fn parse_playlist_stamps(
         entries,
         next_offset,
         ..
-    } = page_frame(page, offset)?;
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
     let stamps = entries
         .iter()
         .filter_map(|e| {
@@ -607,7 +742,8 @@ pub fn parse_playlist_stamps(
     Ok((stamps, next_offset))
 }
 
-/// `/me/tracks?limit=1`: the liked total (required) and the newest entry's `added_at`.
+/// `/me/tracks?limit=1`: the liked total (required) and the newest entry's `added_at`. The same
+/// reading serves `/me/albums?limit=1` (its entries carry `added_at` too).
 pub fn parse_liked_stamp(page: &Value) -> Result<(u32, Option<String>), UnexpectedShape> {
     let items = page
         .get("items")
@@ -811,10 +947,11 @@ mod tests {
     fn the_row_cap_stops_paging_and_says_so() {
         let entries: Vec<Value> = (0..50).map(|_| json!({"item": track(A, "t")})).collect();
         let more = json!("https://api.spotify.com/x");
-        let r = parse_track_page(&page(entries.clone(), more.clone()), 1950).unwrap();
+        let last = LIBRARY_MAX_ROWS - 50;
+        let r = parse_track_page(&page(entries.clone(), more.clone()), last).unwrap();
         assert_eq!((r.next_offset, r.truncated), (None, true));
-        let r = parse_track_page(&page(entries, more), 1900).unwrap();
-        assert_eq!((r.next_offset, r.truncated), (Some(1950), false));
+        let r = parse_track_page(&page(entries, more), last - 50).unwrap();
+        assert_eq!((r.next_offset, r.truncated), (Some(last), false));
     }
 
     // ---- playlists
@@ -1121,6 +1258,54 @@ mod tests {
         assert_eq!(y(json!("١٩٩٩")), None);
         assert_eq!(y(json!(1999)), None);
         assert_eq!(parse_year(None), None);
+    }
+
+    /// liked-cache R2-2: the playlists page keeps each `snapshot_id` as the fingerprint reads it.
+    #[test]
+    fn stamped_pages_keep_snapshots_and_added_at() {
+        let p = page(
+            vec![
+                json!({"id": A, "name": "One", "snapshot_id": "snap-a"}),
+                json!({"id": B, "name": "Two"}),
+                json!({"id": "", "snapshot_id": "x"}),
+            ],
+            Value::Null,
+        );
+        let s = parse_playlist_page_stamped(&p, 0, "me").unwrap();
+        let snaps: Vec<_> = s
+            .items
+            .iter()
+            .map(|(pl, sn)| (pl.id.as_str(), sn.as_deref()))
+            .collect();
+        assert_eq!(snaps, [(A, Some("snap-a")), (B, None)]);
+        assert_eq!(s.skipped, 1);
+        // The plain page is the same rows without the stamps.
+        let plain = parse_playlist_page(&p, 0, "me").unwrap();
+        assert_eq!(
+            plain.items,
+            s.items.iter().map(|(pl, _)| pl.clone()).collect::<Vec<_>>()
+        );
+        // The fingerprint's own stamp for the same entry.
+        let (stamps, _) = parse_playlist_stamps(&p, 0).unwrap();
+        assert_eq!(stamps[0], (A.to_owned(), "snap-a".to_owned()));
+
+        let p = page(
+            vec![
+                json!({"added_at": "2020-01-02", "album": {"id": A, "name": "Al"}}),
+                json!({"album": {"id": B, "name": "No stamp"}}),
+                json!({"added_at": "x", "album": {"id": "bad"}}),
+            ],
+            Value::Null,
+        );
+        let s = parse_album_page_stamped(&p, 0).unwrap();
+        let at: Vec<_> = s
+            .items
+            .iter()
+            .map(|(a, at)| (a.id.as_str(), at.as_deref()))
+            .collect();
+        assert_eq!(at, [(A, Some("2020-01-02")), (B, None)]);
+        assert_eq!(s.skipped, 1);
+        assert_eq!(parse_album_page(&p, 0).unwrap().items.len(), 2);
     }
 
     /// I4

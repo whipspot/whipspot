@@ -113,8 +113,17 @@ impl AuthFlow for SpotifyProvider {
                     // A missing id is the same failure as a malformed one; `login_web`
                     // validates the shape before anything else happens.
                     let id = input.get(INPUT_CLIENT_ID).unwrap_or("");
-                    self.auth.login_web(id).await.map_err(fail)?;
-                    self.api.forget_user();
+                    let result = self.auth.login_web(id).await;
+                    // The cached library belongs to the login that was stored: a new login (maybe
+                    // another account) or a failed write that cleared it ends it (D8). The user
+                    // id goes first, so an account check started meanwhile asks again.
+                    if matches!(result, Ok(()) | Err(AuthError::CredentialStore)) {
+                        self.api.forget_user();
+                        if let Some(c) = &self.cache {
+                            c.clear().await;
+                        }
+                    }
+                    result.map_err(fail)?;
                     self.watch.reset();
                 }
                 STEP_CONNECT if self.connect.is_some() => {
@@ -154,6 +163,9 @@ impl AuthFlow for SpotifyProvider {
                     let result = self.auth.logout_web().await;
                     self.api.forget_user();
                     self.watch.reset();
+                    if let Some(c) = &self.cache {
+                        c.clear().await;
+                    }
                     result.map_err(fail)?;
                 }
                 STEP_CONNECT if self.connect.is_some() => {

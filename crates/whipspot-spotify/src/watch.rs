@@ -2,8 +2,11 @@
 //! (the phone's app) and tells the front-end with one [`UiEvent::LibraryChanged`], so its lists
 //! load again.
 //!
-//! A check asks for a [`Fingerprint`] (playlist version stamps, liked total and newest
-//! `added_at`) and compares it with the last one. The first check only stores it. A failed or
+//! A check asks for a [`Fingerprint`] (the playlists' rows and version stamps, the liked songs'
+//! and the saved albums' total and newest `added_at`) and compares it with the last one. The
+//! first check only stores it. With the library cache (liked-cache step 4), each check first
+//! reconciles the cache with the fingerprint ([`LibraryCache::reconcile`]); a list it changed
+//! also makes the check send its one event, the first check too. A failed or
 //! malformed answer changes nothing, and while Spotify's rate limit holds no request is sent. Checks are asked for by
 //!
 //! * the front-end, on window focus ([`LibraryWatch::check`], at most one per 15 min),
@@ -17,7 +20,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::Duration,
@@ -26,13 +29,14 @@ use std::{
 use tokio::{sync::broadcast, time::Instant};
 
 use crate::{
+    cache::LibraryCache,
     provider::ID,
     webapi::{self, Fingerprint, WebApi},
 };
 use whipspot_core::{events::UiEvent, provider::BoxFuture};
 
 /// The least time between two checks asked for by the front-end (window focus).
-/// Every check costs at least two Web API requests from a Development Mode quota (MD199).
+/// Every check costs at least three Web API requests from a Development Mode quota (MD199).
 pub(crate) const FOCUS_GAP: Duration = Duration::from_secs(15 * 60);
 /// The time between the timer's checks.
 pub(crate) const TIMER_PERIOD: Duration = Duration::from_secs(30 * 60);
@@ -67,6 +71,8 @@ pub(crate) struct LibraryWatch {
     running: tokio::sync::Mutex<()>,
     /// A hint's wait is under way; later hints join it.
     hint_armed: AtomicBool,
+    /// The library cache each check reconciles, when the provider has one.
+    cache: OnceLock<Arc<LibraryCache>>,
 }
 
 impl LibraryWatch {
@@ -80,7 +86,13 @@ impl LibraryWatch {
             state: Mutex::new(State::default()),
             running: tokio::sync::Mutex::new(()),
             hint_armed: AtomicBool::new(false),
+            cache: OnceLock::new(),
         })
+    }
+
+    /// Each check from now on reconciles `cache` with its fingerprint. Set once.
+    pub(crate) fn set_cache(&self, cache: Arc<LibraryCache>) {
+        let _ = self.cache.set(cache);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -114,27 +126,38 @@ impl LibraryWatch {
     }
 
     /// A check that ignores the gap (the timer, a dealer hint); waits for one that runs now.
-    async fn check_now(&self) {
+    pub(crate) async fn check_now(&self) {
         let _running = self.running.lock().await;
         self.lock().started = Some(Instant::now());
         log::debug!("library watch: check on the timer or a Connect hint");
         self.compare().await;
     }
 
-    /// Fetch, compare, store, and send at most one event. The caller holds `running`.
+    /// Fetch, reconcile the cache, compare, store, and send at most one event (after the
+    /// reconcile's own work). The caller holds `running`. The cache's generation is read before
+    /// the fingerprint, so a login change during the fetch makes the reconcile do nothing.
     async fn compare(&self) {
         let generation = self.lock().generation;
+        let cache = self.cache.get().cloned();
+        let cache_generation = cache.as_ref().map(|c| c.generation());
         let Ok(fresh) = self.source.fingerprint().await else {
             return;
+        };
+        if self.lock().generation != generation {
+            return;
+        }
+        let reconciled = match (&cache, cache_generation) {
+            (Some(c), Some(g)) => c.reconcile(g, &fresh).await,
+            _ => false,
         };
         let changed = {
             let mut s = self.lock();
             if s.generation != generation {
                 return;
             }
-            let changed = s.last.as_ref().is_some_and(|old| *old != fresh);
+            let differs = s.last.as_ref().is_some_and(|old| *old != fresh);
             s.last = Some(fresh);
-            changed
+            differs || reconciled
         };
         if changed {
             log::info!("library watch: the library changed, lists reload");
@@ -212,6 +235,7 @@ mod tests {
                 .collect(),
             liked_total: total,
             liked_newest: newest.map(str::to_owned),
+            ..Fingerprint::default()
         }
     }
 

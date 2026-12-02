@@ -555,10 +555,11 @@ pub enum ListKind {
 
 impl ListKind {
     /// Whether a typed filter pages this list to its end (D8): the library's own track lists
-    /// (Liked, an open playlist or album), whose page sizes bound the requests (a provider's
-    /// Liked list is at most 40 pages). Search results never do: their pages can be small (10
-    /// rows, up to 100 requests) or of a size the server chooses, so a filter there covers the
-    /// rows that are loaded, and scrolling loads more.
+    /// (Liked, an open playlist or album). How many pages that takes, and what each costs, is
+    /// the provider's: it chooses the page sizes and may answer them from its own cache, and
+    /// no bound is claimed here for every provider. Search results never do: their pages can
+    /// be small (10 rows, up to 100 requests) or of a size the server chooses, so a filter
+    /// there covers the rows that are loaded, and scrolling loads more.
     pub fn filter_pages(self) -> bool {
         matches!(
             self,

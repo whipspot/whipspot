@@ -6,6 +6,10 @@
 //! A card whose control was not drawn this frame is left out of the count (a provider button needs
 //! two providers; the pill is hidden when it does not fit). The window stays usable: nothing is
 //! dimmed, and only the card's own rectangle takes the pointer.
+//!
+//! Each card has a `since` version (the cards of the first tour: 1, later ones: higher). A launch
+//! with a saved version below [`TOUR_VERSION`] shows only the cards newer than it, counted among
+//! themselves; "Show tips again" shows all of them.
 
 use lune_ui::input::{Event, Key, NamedKey};
 use lune_ui::paint::Rect;
@@ -35,6 +39,10 @@ const FOOTER_H: f32 = 28.0;
 const TITLE_H: f32 = 24.0;
 const BODY_SIZE: f32 = 12.5;
 
+/// The version of the tour as this build shows it: the newest `since` of its cards. A saved
+/// version at or above it means the user has seen every card.
+pub const TOUR_VERSION: u32 = 2;
+
 /// One card of the tour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
@@ -43,15 +51,19 @@ enum Card {
     AutoHide,
     Quality,
     Queue,
+    NowPlaying,
+    Search,
 }
 
 /// The cards in the order they are shown.
-const CARDS: [Card; 5] = [
+const CARDS: [Card; 7] = [
     Card::Library,
     Card::Music,
     Card::AutoHide,
     Card::Quality,
     Card::Queue,
+    Card::NowPlaying,
+    Card::Search,
 ];
 
 impl Card {
@@ -62,6 +74,8 @@ impl Card {
             Card::AutoHide => "Auto-hide",
             Card::Quality => "Sound quality",
             Card::Queue => "Up next",
+            Card::NowPlaying => "Now playing",
+            Card::Search => "Search",
         }
     }
 
@@ -76,6 +90,14 @@ impl Card {
                 "What is playing and how it reaches your speakers. Click it for the Audio window."
             }
             Card::Queue => "Open the queue to see and reorder what plays next.",
+            Card::NowPlaying => {
+                "Click the window title to switch between your library and what is playing. \
+                 The wheel scrolls the lyrics."
+            }
+            Card::Search => {
+                "Find songs, albums and playlists. Right-click a song or an album anywhere \
+                 for more choices."
+            }
         }
     }
 
@@ -87,12 +109,26 @@ impl Card {
             Card::AutoHide => a.eye,
             Card::Quality => a.pill,
             Card::Queue => a.queue,
+            Card::NowPlaying => a.title,
+            Card::Search => a.search,
         }
     }
 
-    /// The card sits below its control (the top bar's) or above it (the media panel's).
+    /// The tour version that introduced the card.
+    fn since(self) -> u32 {
+        match self {
+            Card::Library | Card::Music | Card::AutoHide | Card::Quality | Card::Queue => 1,
+            Card::NowPlaying | Card::Search => 2,
+        }
+    }
+
+    /// The card sits below its control (the top bar's and the title's) or above it (the media
+    /// panel's).
     fn below(self) -> bool {
-        matches!(self, Card::Library | Card::Music | Card::AutoHide)
+        matches!(
+            self,
+            Card::Library | Card::Music | Card::AutoHide | Card::NowPlaying | Card::Search
+        )
     }
 }
 
@@ -118,20 +154,30 @@ enum Pick {
 #[derive(Debug, Default)]
 pub(crate) struct Tour {
     at: Option<usize>,
+    /// Only the cards newer than this version show (0: all).
+    since: u32,
     /// The tour ended since the last [`Tour::take_finished`].
     finished: bool,
 }
 
 impl Tour {
-    /// Starts at the first card.
+    /// Starts at the first card, with every card to show.
     pub(crate) fn start(&mut self) {
+        self.start_since(0);
+    }
+
+    /// Starts with only the cards newer than `version` (a launch after the user saw that tour).
+    pub(crate) fn start_since(&mut self, version: u32) {
         self.at = Some(0);
+        self.since = version;
         self.finished = false;
     }
 
-    /// Shows the card at list index `i` (the demo's forced card).
-    pub(crate) fn show(&mut self, i: usize) {
+    /// Shows the card at list index `i`, of the cards newer than `version` (the demo's forced
+    /// card).
+    pub(crate) fn show(&mut self, i: usize, version: u32) {
         self.at = Some(i.min(CARDS.len() - 1));
+        self.since = version;
         self.finished = false;
     }
 
@@ -156,9 +202,11 @@ impl Tour {
         self.finished = true;
     }
 
-    /// The cards available in `a`, in order, as indices into [`CARDS`].
-    fn available(a: &Anchors) -> impl Iterator<Item = usize> + '_ {
-        (0..CARDS.len()).filter(|&i| CARDS[i].anchor(a).is_some())
+    /// The cards to show with `a`, in order, as indices into [`CARDS`]: newer than this tour's
+    /// `since`, with their control drawn.
+    fn available<'a>(&self, a: &'a Anchors) -> impl Iterator<Item = usize> + 'a {
+        let since = self.since;
+        (0..CARDS.len()).filter(move |&i| CARDS[i].since() > since && CARDS[i].anchor(a).is_some())
     }
 
     /// The card to show this frame, or `None` when none is (not running, not in Browse, or the
@@ -170,13 +218,13 @@ impl Tour {
         if !browse || a.gear.is_none() {
             return None;
         }
-        let Some(i) = Self::available(a).find(|&i| i >= at) else {
+        let Some(i) = self.available(a).find(|&i| i >= at) else {
             self.end();
             return None;
         };
         self.at = Some(i);
-        let m = Self::available(a).count();
-        let n = Self::available(a).take_while(|&j| j <= i).count();
+        let m = self.available(a).count();
+        let n = self.available(a).take_while(|&j| j <= i).count();
         Some(View {
             card: CARDS[i],
             n,
@@ -190,7 +238,7 @@ impl Tour {
         let Some(at) = self.at else {
             return;
         };
-        match Self::available(a).find(|&i| i > at) {
+        match self.available(a).find(|&i| i > at) {
             Some(i) => self.at = Some(i),
             None => self.end(),
         }
@@ -376,6 +424,8 @@ mod tests {
             eye: Some(rect(110.0)),
             pill: Some(rect(160.0)),
             queue: Some(rect(210.0)),
+            title: Some(Rect::new(300.0, 7.0, 160.0, 26.0)),
+            search: Some(rect(500.0)),
         }
     }
 
@@ -390,6 +440,14 @@ mod tests {
             eye: Some(m.hide_hit()),
             pill: Some(Rect::new(l.media.right() - 330.0, c.1 - 15.0, 170.0, 30.0)),
             queue: Some(Rect::new(c.0 - 16.0, c.1 - 16.0, 32.0, 32.0)),
+            // The title group's click rect: centred in the caption band, a few px off its edges.
+            title: Some(Rect::new(
+                (w - 180.0) / 2.0,
+                l.caption.y + 7.0,
+                180.0,
+                l.caption.h - 14.0,
+            )),
+            search: Some(m.field),
         }
     }
 
@@ -409,7 +467,7 @@ mod tests {
         let mut t = started();
         for (i, card) in CARDS.iter().enumerate() {
             let v = t.view(&a, true).expect("a card");
-            assert_eq!((v.card, v.n, v.m), (*card, i + 1, 5));
+            assert_eq!((v.card, v.n, v.m), (*card, i + 1, 7));
             t.next(&a);
         }
         assert!(!t.running());
@@ -432,9 +490,11 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                (Card::Music, 1, 3),
-                (Card::AutoHide, 2, 3),
-                (Card::Queue, 3, 3)
+                (Card::Music, 1, 5),
+                (Card::AutoHide, 2, 5),
+                (Card::Queue, 3, 5),
+                (Card::NowPlaying, 4, 5),
+                (Card::Search, 5, 5)
             ]
         );
         assert!(t.take_finished());
@@ -449,11 +509,13 @@ mod tests {
         assert_eq!(shown(&mut t, &a), Some(Card::AutoHide));
         let gone = Anchors { eye: None, ..a };
         let v = t.view(&gone, true).expect("the next card");
-        assert_eq!((v.card, v.n, v.m), (Card::Quality, 3, 4));
+        assert_eq!((v.card, v.n, v.m), (Card::Quality, 3, 6));
         // None left after the last control goes: the tour ends.
         let none = Anchors {
             pill: None,
             queue: None,
+            title: None,
+            search: None,
             ..gone
         };
         assert_eq!(t.view(&none, true), None);
@@ -471,12 +533,80 @@ mod tests {
         assert!(!t.take_finished(), "the flag is taken once");
         // Done: Next on the last card.
         let mut t = started();
-        for _ in 0..4 {
+        for _ in 0..6 {
             t.next(&a);
         }
-        assert_eq!(shown(&mut t, &a), Some(Card::Queue));
+        assert_eq!(shown(&mut t, &a), Some(Card::Search));
         t.next(&a);
         assert!(!t.running() && t.take_finished());
+    }
+
+    #[test]
+    fn a_tour_since_version_one_shows_the_two_new_cards_counted_among_themselves() {
+        let a = all();
+        let mut t = Tour::default();
+        t.start_since(1);
+        let v = t.view(&a, true).expect("a card");
+        assert_eq!((v.card, v.n, v.m), (Card::NowPlaying, 1, 2));
+        t.next(&a);
+        let v = t.view(&a, true).expect("a card");
+        assert_eq!((v.card, v.n, v.m), (Card::Search, 2, 2));
+        t.next(&a);
+        assert!(!t.running(), "Done ends it");
+        assert!(t.take_finished());
+    }
+
+    #[test]
+    fn a_tour_since_version_zero_or_a_restart_shows_all_seven() {
+        let a = all();
+        let mut t = Tour::default();
+        t.start_since(0);
+        assert_eq!(
+            t.view(&a, true).map(|v| (v.card, v.m)),
+            Some((Card::Library, 7))
+        );
+        // "Show tips again" after a since-1 launch shows all of them.
+        t.start_since(1);
+        t.start();
+        assert_eq!(
+            t.view(&a, true).map(|v| (v.card, v.m)),
+            Some((Card::Library, 7))
+        );
+        // A version at the app's own shows none.
+        t.start_since(TOUR_VERSION);
+        assert_eq!(t.view(&a, true), None);
+        assert!(!t.running() && t.take_finished());
+    }
+
+    #[test]
+    fn a_new_card_without_its_control_is_skipped_and_left_out_of_the_count() {
+        let a = Anchors {
+            search: None,
+            ..all()
+        };
+        let mut t = Tour::default();
+        t.start_since(1);
+        let v = t.view(&a, true).expect("a card");
+        assert_eq!((v.card, v.n, v.m), (Card::NowPlaying, 1, 1));
+        t.next(&a);
+        assert!(!t.running());
+        // The title control gone too: nothing left, the tour ends at once.
+        let none = Anchors { title: None, ..a };
+        t.start_since(1);
+        assert_eq!(t.view(&none, true), None);
+        assert!(t.take_finished());
+    }
+
+    #[test]
+    fn the_new_cards_are_short_enough_for_three_lines() {
+        for card in [Card::NowPlaying, Card::Search] {
+            assert!(card.body().len() <= 112, "{}", card.body());
+            assert_eq!(card.since(), 2);
+        }
+        for card in &CARDS[..5] {
+            assert_eq!(card.since(), 1);
+        }
+        assert_eq!(CARDS.iter().map(|c| c.since()).max(), Some(TOUR_VERSION));
     }
 
     #[test]

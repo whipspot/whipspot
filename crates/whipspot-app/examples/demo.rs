@@ -97,10 +97,13 @@
 //! `c-account-helper@1x` shows the Accounts pane with the demo provider's first step carrying an
 //! action button ("Update") and a status line, and a second provider registered.
 //!
-//! Six more show the first-run tour (`Force.tour`, a second provider registered so every card has its
+//! Ten more show the first-run tour (`Force.tour`, a second provider registered so every card has its
 //! control): `a-`/`b-`/`c-tour@1x` (card 1, "Your library", below the provider button), `c-tour-pill@1x`
 //! (card 4 above the quality pill), `c-tour-queue@1x` (card 5 above the queue icon) and
-//! `c-tour-min@1x` (760x480, card 1). Every other shot runs with the tour off.
+//! `c-tour-min@1x` (760x480, card 1); `c-tour-title@1x` and `c-tour-search@1x` (cards 6 and 7, the
+//! "Now playing" card below the window title and the "Search" card below the search field),
+//! `c-tour-title-min@1x` (760x480, card 6) and `c-tour-new@1x` (the replay for a user who saw the
+//! first five cards: card 6 counted "1 of 2"). Every other shot runs with the tour off.
 //!
 //! Four more show the update UI (auto-update step 4): `c-settings-update-unavailable@1x`,
 //! `c-settings-update-available@1x` and `c-settings-update-downloading@1x` (1440x2200: the About
@@ -582,6 +585,8 @@ struct Shot {
     collab: bool,
     /// The first-run tour's card at this list index is forced on.
     tour: Option<usize>,
+    /// With `tour`: only the cards newer than this tour version show (0: all).
+    tour_since: u32,
     /// Routes opened first, so the breadcrumb has a previous page (the last one is the previous).
     trail: Vec<Route>,
     /// The artist page's release chip.
@@ -631,6 +636,7 @@ impl Shot {
             helper_status: false,
             collab: false,
             tour: None,
+            tour_since: 0,
             trail: Vec::new(),
             group: None,
             saved: None,
@@ -990,6 +996,27 @@ fn shots() -> Vec<Shot> {
         size: MIN_DUMP_SIZE,
         ..Shot::new("c-tour-min@1x", ThemeId::C, Route::Albums)
     });
+    // The title and search cards (6 and 7 of 7), the title card in the narrowest window, and the
+    // replay for a user who saw the first five (the title card counted "1 of 2").
+    for (name, card) in [("c-tour-title@1x", 5), ("c-tour-search@1x", 6)] {
+        shots.push(Shot {
+            second_provider: true,
+            tour: Some(card),
+            ..Shot::new(name, ThemeId::C, Route::Albums)
+        });
+    }
+    shots.push(Shot {
+        second_provider: true,
+        tour: Some(5),
+        size: MIN_DUMP_SIZE,
+        ..Shot::new("c-tour-title-min@1x", ThemeId::C, Route::Albums)
+    });
+    shots.push(Shot {
+        second_provider: true,
+        tour: Some(5),
+        tour_since: 1,
+        ..Shot::new("c-tour-new@1x", ThemeId::C, Route::Albums)
+    });
     for (t, theme) in [("a", ThemeId::A), ("b", ThemeId::B), ("c", ThemeId::C)] {
         let c = theme == ThemeId::C;
         shots.push(Shot {
@@ -1184,6 +1211,7 @@ fn script_for<'a>(
             auto_hide: shot.auto_hide,
             // Every shot is without the tour but the ones that force a card (Force.tour).
             tour_seen: true,
+            tour_version: whipspot_ui::TOUR_VERSION,
             ..UiPrefs::default()
         });
     if let Some(scanning) = shot.folders {
@@ -1235,6 +1263,7 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
         eq_meters: shot.eq_meters,
         queue_drag: shot.queue_drag,
         tour: shot.tour,
+        tour_since: shot.tour_since,
         group: shot.group,
         search_kind: shot.search_kind,
         menu: shot.menu,
@@ -2167,6 +2196,7 @@ fn capture_settings_skins(rt: &tokio::runtime::Runtime, path: &Path) -> anyhow::
             theme: shot.theme,
             auto_hide: shot.auto_hide,
             tour_seen: true,
+            tour_version: whipspot_ui::TOUR_VERSION,
             ..UiPrefs::default()
         })
         .with_skins(library, Some(SKINS_FOLDER.to_owned()));

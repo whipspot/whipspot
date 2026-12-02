@@ -294,9 +294,13 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         ctx.for_owner(SPOTIFY_ID),
         SpotifyOutput::Core,
     )
-    .with_quality(spotify_quality(quality))
-    .with_library_watch()
-    .with_playback_warmup();
+    .with_quality(spotify_quality(quality));
+    // The library cache goes before the watch, which reconciles it; with no directory root
+    // there is nowhere to keep it and the lists load from the network as before.
+    if let Some(paths) = paths {
+        spotify = spotify.with_library_cache(&paths.cache_dir);
+    }
+    let mut spotify = spotify.with_library_watch().with_playback_warmup();
     if let Some(device_id) = settings.ensure_connect_device_id().map(str::to_owned) {
         let host = gethostname::gethostname();
         spotify = spotify.with_connect(ConnectOptions {
@@ -391,6 +395,7 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         quality,
         auto_hide: settings.auto_hide,
         tour_seen: settings.tour_seen,
+        tour_version: settings.tour_version,
     };
     let folder = paths.map(|p| p.skins_dir().display().to_string());
     // The tray icon's menu chooses from the same library; its Skin row needs the skins folder.
@@ -494,6 +499,7 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
     settings.stream_quality = view.stream_quality().key().to_owned();
     settings.auto_hide = view.auto_hide();
     settings.tour_seen = view.tour_seen();
+    settings.tour_version = view.tour_version();
     settings.last_view = view.tab().key().to_owned();
     save_skin(&mut settings, skin_ui.kept_report());
     settings.window.maximized = report.maximized;

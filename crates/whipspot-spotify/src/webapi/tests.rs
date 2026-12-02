@@ -35,13 +35,13 @@ const CLIENT_ID: &str = "0123456789abcdef0123456789abcdef";
 
 // ---------------------------------------------------------------- mock server
 
-struct Canned {
+pub(crate) struct Canned {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: String,
 }
 
-fn ok(body: serde_json::Value) -> Canned {
+pub(crate) fn ok(body: serde_json::Value) -> Canned {
     Canned {
         status: 200,
         headers: vec![],
@@ -49,7 +49,7 @@ fn ok(body: serde_json::Value) -> Canned {
     }
 }
 
-fn status(code: u16) -> Canned {
+pub(crate) fn status(code: u16) -> Canned {
     Canned {
         status: code,
         headers: vec![],
@@ -77,8 +77,8 @@ struct Recorded {
     content_length: Option<String>,
 }
 
-struct Mock {
-    base: String,
+pub(crate) struct Mock {
+    pub(crate) base: String,
     port: u16,
     hits: Arc<Mutex<Vec<Recorded>>>,
     stop: Arc<AtomicBool>,
@@ -87,12 +87,17 @@ struct Mock {
 
 impl Mock {
     fn start(script: Vec<Canned>) -> Mock {
+        let mut script: VecDeque<Canned> = script.into();
+        Mock::route(move |_| script.pop_front().unwrap_or_else(|| status(599)))
+    }
+
+    /// A mock that answers each request with `route(request line)`.
+    pub(crate) fn route(mut route: impl FnMut(&str) -> Canned + Send + 'static) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (h, s) = (hits.clone(), stop.clone());
-        let mut script: VecDeque<Canned> = script.into();
         let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if s.load(SeqCst) {
@@ -102,8 +107,8 @@ impl Mock {
                 let Some(rec) = read_request(&mut conn) else {
                     continue;
                 };
+                let c = route(&rec.request_line);
                 h.lock().unwrap().push(rec);
-                let c = script.pop_front().unwrap_or_else(|| status(599));
                 let mut out = format!("HTTP/1.1 {} X\r\n", c.status);
                 for (k, v) in &c.headers {
                     out.push_str(&format!("{k}: {v}\r\n"));
@@ -125,7 +130,7 @@ impl Mock {
         }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.hits
             .lock()
             .unwrap()
@@ -180,11 +185,42 @@ fn read_request(conn: &mut TcpStream) -> Option<Recorded> {
 // ---------------------------------------------------------------- token fake and rig
 
 /// Web slot backend: tokens are `web-access-<n>`; refresh failures can be scripted.
-struct FakeWeb {
+pub(crate) struct FakeWeb {
     refreshes: AtomicUsize,
     errors: Mutex<VecDeque<TokenError>>,
     /// Scopes named in each token response (empty = no `scope` field).
     scopes: Mutex<Vec<String>>,
+}
+
+impl FakeWeb {
+    /// A backend whose refreshes all succeed.
+    pub(crate) fn new() -> Arc<FakeWeb> {
+        Arc::new(FakeWeb {
+            refreshes: AtomicUsize::new(0),
+            errors: Mutex::default(),
+            scopes: Mutex::default(),
+        })
+    }
+}
+
+/// A [`WebApi`] on `tokens` against `base` with the production gap and a sleeper that records
+/// each wait and moves a fake clock by it (nothing really sleeps), and the recorded waits.
+pub(crate) fn paced_api(tokens: WebTokens, base: String) -> (WebApi, Arc<Mutex<Vec<Duration>>>) {
+    let clock = Arc::new(Clock {
+        base: Instant::now(),
+        offset_ms: AtomicUsize::new(0),
+    });
+    let c = clock.clone();
+    let now: super::Clock =
+        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64));
+    let sleeps: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let log = sleeps.clone();
+    let sleeper: pace::Sleeper = Arc::new(move |d| {
+        log.lock().unwrap().push(d);
+        clock.offset_ms.fetch_add(d.as_millis() as usize, SeqCst);
+        Box::pin(async {})
+    });
+    (WebApi::for_test_paced(tokens, base, now, sleeper), sleeps)
 }
 
 impl SlotBackend for FakeWeb {
@@ -231,9 +267,20 @@ struct Rig {
     mock: Mock,
     web: Arc<FakeWeb>,
     clock: Arc<Clock>,
+    /// The waits the pacer asked for (only a paced rig records them).
+    sleeps: Arc<Mutex<Vec<Duration>>>,
 }
 
 fn rig_with_login(script: Vec<Canned>, logged_in: bool) -> Rig {
+    rig_build(script, logged_in, false)
+}
+
+/// A rig with the production gap whose sleeper records the wait and moves the fake clock by it.
+fn rig_paced(script: Vec<Canned>) -> Rig {
+    rig_build(script, true, true)
+}
+
+fn rig_build(script: Vec<Canned>, logged_in: bool, paced: bool) -> Rig {
     let store = Arc::new(MemoryStore::default());
     if logged_in {
         store
@@ -260,16 +307,26 @@ fn rig_with_login(script: Vec<Canned>, logged_in: bool) -> Rig {
         offset_ms: AtomicUsize::new(0),
     });
     let c = clock.clone();
-    let api = WebApi::for_test(
-        auth.web(),
-        mock.base.clone(),
-        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64)),
-    );
+    let now: super::Clock =
+        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64));
+    let sleeps: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let api = if paced {
+        let (c, log) = (clock.clone(), sleeps.clone());
+        let sleeper: pace::Sleeper = Arc::new(move |d| {
+            log.lock().unwrap().push(d);
+            c.offset_ms.fetch_add(d.as_millis() as usize, SeqCst);
+            Box::pin(async {})
+        });
+        WebApi::for_test_paced(auth.web(), mock.base.clone(), now, sleeper)
+    } else {
+        WebApi::for_test(auth.web(), mock.base.clone(), now)
+    };
     Rig {
         api,
         mock,
         web,
         clock,
+        sleeps,
     }
 }
 
@@ -580,15 +637,123 @@ async fn playlist_ids_are_validated_before_any_request() {
 async fn offsets_beyond_the_row_cap_are_rejected_locally() {
     let r = rig(vec![]);
     assert_eq!(
-        r.api.liked_tracks(MAX_ROWS).await,
+        r.api.liked_tracks(LIBRARY_MAX_ROWS).await,
         Err(Error::InvalidOffset)
     );
     assert_eq!(
         r.api.playlist_items(PL, u32::MAX).await,
         Err(Error::InvalidOffset)
     );
-    assert_eq!(r.api.playlists(MAX_ROWS).await, Err(Error::InvalidOffset));
+    assert_eq!(
+        r.api.playlists(LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
     assert_eq!(r.mock.count(), 0);
+}
+
+/// D6 of liked-cache: the library lists reach `LIBRARY_MAX_ROWS`, artist releases stay at
+/// `MAX_ROWS`, and a liked page whose next offset reaches the cap says `truncated`.
+#[tokio::test]
+async fn the_library_cap_is_separate_from_the_releases_cap() {
+    assert_eq!(LIBRARY_MAX_ROWS, 10_000);
+    assert_eq!(MAX_ROWS, 2000);
+    let entries: Vec<_> = (0..50).map(|_| json!({"track": track(A)})).collect();
+    let r = rig(vec![
+        ok(items_page(
+            entries.clone(),
+            json!("https://api.spotify.com/x"),
+        )),
+        ok(items_page(entries, json!("https://api.spotify.com/x"))),
+    ]);
+    let page = r.api.liked_tracks(LIBRARY_MAX_ROWS - 100).await.unwrap();
+    assert_eq!(
+        (page.next_offset, page.truncated),
+        (Some(LIBRARY_MAX_ROWS - 50), false)
+    );
+    let page = r.api.liked_tracks(LIBRARY_MAX_ROWS - 50).await.unwrap();
+    assert_eq!((page.next_offset, page.truncated), (None, true));
+    assert_eq!(r.mock.count(), 2);
+    // The last offset the cap allows is accepted (it reaches the network); the cap itself is not.
+    let r = rig(vec![ok(items_page(vec![], json!(null)))]);
+    assert!(r.api.liked_tracks(LIBRARY_MAX_ROWS - 1).await.is_ok());
+    assert_eq!(r.mock.count(), 1);
+    assert_eq!(
+        r.api.liked_tracks(LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api.playlist_items(PL, LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api.album_tracks(A, LIBRARY_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api
+            .artist_releases(&format!("spotify:artist:{A}"), ReleaseGroup::All, MAX_ROWS)
+            .await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(r.mock.count(), 1);
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[tokio::test]
+async fn requests_start_at_least_the_gap_apart() {
+    let page = || ok(items_page(vec![json!({"track": track(A)})], json!(null)));
+    let r = rig_paced(vec![page(), page(), page()]);
+    for _ in 0..3 {
+        r.api.liked_tracks(0).await.unwrap();
+    }
+    assert_eq!(*r.sleeps.lock().unwrap(), [ms(0), ms(250), ms(250)]);
+    assert_eq!(pace::MIN_GAP, ms(250));
+    // Idle for longer than the gap: the next request goes at once.
+    r.clock.advance(5);
+    r.api.liked_tracks(0).await.unwrap_err(); // the script is spent; the wait is what counts
+    assert_eq!(r.sleeps.lock().unwrap().last(), Some(&ms(0)));
+}
+
+#[tokio::test]
+async fn the_401_retry_is_paced_too() {
+    let r = rig_paced(vec![
+        status(401),
+        ok(items_page(vec![json!({"track": track(A)})], json!(null))),
+    ]);
+    r.api.liked_tracks(0).await.unwrap();
+    assert_eq!(r.mock.count(), 2);
+    assert_eq!(*r.sleeps.lock().unwrap(), [ms(0), ms(250)]);
+}
+
+#[tokio::test]
+async fn a_closed_gate_fails_at_once_without_waiting() {
+    let r = rig_paced(vec![too_many(Some("30")), status(599)]);
+    assert_eq!(
+        r.api.liked_tracks(0).await,
+        Err(Error::RateLimited {
+            retry_after_secs: 30
+        })
+    );
+    let waits = r.sleeps.lock().unwrap().len();
+    assert_eq!(
+        r.api.liked_tracks(0).await,
+        Err(Error::RateLimited {
+            retry_after_secs: 30
+        })
+    );
+    assert_eq!(r.sleeps.lock().unwrap().len(), waits, "no wait, no request");
+    assert_eq!(r.mock.count(), 1);
+}
+
+#[tokio::test]
+async fn a_bulk_pause_waits_exactly_the_bulk_gap() {
+    let r = rig_paced(vec![]);
+    r.api.bulk_pause().await;
+    assert_eq!(*r.sleeps.lock().unwrap(), [pace::BULK_GAP]);
+    assert_eq!(pace::BULK_GAP, Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -829,7 +994,7 @@ async fn new_endpoints_validate_locally_and_go_through_the_gate() {
     );
     assert_eq!(r.api.album_tracks("../x", 0).await, Err(Error::InvalidId));
     assert_eq!(
-        r.api.saved_albums(MAX_ROWS).await,
+        r.api.saved_albums(LIBRARY_MAX_ROWS).await,
         Err(Error::InvalidOffset)
     );
     assert_eq!(r.mock.count(), 0);
@@ -1124,12 +1289,26 @@ fn liked_stamp(total: u32, newest: Option<&str>) -> serde_json::Value {
     json!({"items": items, "total": total, "next": null})
 }
 
+fn me_ok() -> Canned {
+    ok(json!({"id": "me"}))
+}
+
+fn album_stamp(total: u32, newest: Option<&str>) -> serde_json::Value {
+    let items: Vec<_> = newest
+        .map(|t| json!({"added_at": t, "album": {"id": A, "name": "Al"}}))
+        .into_iter()
+        .collect();
+    json!({"items": items, "total": total, "next": null})
+}
+
 #[tokio::test]
 async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() {
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[(B, "snap-b")], json!("https://x/next"))),
         ok(playlist_stamps(&[(A, "snap-a")], json!(null))),
         ok(liked_stamp(7, Some("2026-03-04T05:06:07Z"))),
+        ok(album_stamp(4, Some("2025-01-02T03:04:05Z"))),
     ]);
     let fp = r.api.fingerprint().await.unwrap();
     // Sorted by id, whatever the order Spotify answered in.
@@ -1140,14 +1319,29 @@ async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() 
     want.sort();
     assert_eq!(fp.playlists, want);
     assert!(fp.playlists[0].0 < fp.playlists[1].0);
+    // The rows as the playlists page reads them, in Spotify's order, with their snapshots.
+    let rows: Vec<_> = fp
+        .playlist_rows
+        .iter()
+        .map(|(p, s)| (p.id.as_str(), p.name.as_str(), s.as_deref()))
+        .collect();
+    assert_eq!(rows, [(B, "P", Some("snap-b")), (A, "P", Some("snap-a"))]);
+    assert_eq!(fp.playlist_rows[0].0.readable, Readable::Readable);
+    assert!(fp.playlists_complete);
+    assert_eq!(fp.playlists_total, 3);
     assert_eq!(fp.liked_total, 7);
     assert_eq!(fp.liked_newest.as_deref(), Some("2026-03-04T05:06:07Z"));
+    assert_eq!(fp.albums_total, 4);
+    assert_eq!(fp.albums_newest.as_deref(), Some("2025-01-02T03:04:05Z"));
+    // The user first (once per session), then the playlist pages, the liked songs, the albums.
     assert_eq!(
         r.mock.lines(),
         [
+            "GET /me HTTP/1.1",
             "GET /me/playlists?limit=50&offset=0 HTTP/1.1",
             "GET /me/playlists?limit=50&offset=1 HTTP/1.1",
             "GET /me/tracks?limit=1 HTTP/1.1",
+            "GET /me/albums?limit=1 HTTP/1.1",
         ]
     );
     // The bearer goes in the header only, as everywhere.
@@ -1157,46 +1351,81 @@ async fn fingerprint_reads_playlist_stamps_in_pages_and_the_newest_liked_song() 
 }
 
 #[tokio::test]
+async fn a_rename_with_the_same_snapshot_changes_the_fingerprint() {
+    let page = |name: &str| {
+        json!({"items": [{"id": A, "name": name, "snapshot_id": "s", "owner": {"id": "me"}}],
+               "total": 1, "next": null})
+    };
+    let script = |name: &str| {
+        vec![
+            me_ok(),
+            ok(page(name)),
+            ok(liked_stamp(0, None)),
+            ok(album_stamp(0, None)),
+        ]
+    };
+    let one = rig(script("Old")).api.fingerprint().await.unwrap();
+    let two = rig(script("New")).api.fingerprint().await.unwrap();
+    assert_eq!(one.playlists, two.playlists);
+    assert_ne!(one, two);
+}
+
+#[tokio::test]
 async fn fingerprint_with_no_liked_song_has_no_newest() {
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[], json!(null))),
         ok(liked_stamp(0, None)),
+        ok(album_stamp(0, None)),
     ]);
     let fp = r.api.fingerprint().await.unwrap();
     assert_eq!(fp.liked_total, 0);
     assert_eq!(fp.liked_newest, None);
+    assert_eq!((fp.albums_total, fp.albums_newest), (0, None));
 }
 
 #[tokio::test]
 async fn fingerprint_reads_at_most_twenty_playlist_pages() {
-    let mut script: Vec<Canned> = (0..25)
-        .map(|_| ok(playlist_stamps(&[(A, "s")], json!("https://x/next"))))
-        .collect();
+    let mut script: Vec<Canned> = vec![me_ok()];
+    script.extend((0..20).map(|_| ok(playlist_stamps(&[(A, "s")], json!("https://x/next")))));
     script.push(ok(liked_stamp(1, Some("t"))));
+    script.push(ok(album_stamp(0, None)));
     let r = rig(script);
-    // Twenty playlist pages, then the liked request, though the 20th still had a next page.
+    // Twenty playlist pages, then the liked request, though the 20th still had a next page;
+    // the list is marked as not complete.
     let fp = r.api.fingerprint().await.unwrap();
     assert_eq!(fp.playlists.len(), 20);
-    assert_eq!(fp.liked_newest, None);
-    assert_eq!(
-        r.mock.lines().last().unwrap(),
-        "GET /me/tracks?limit=1 HTTP/1.1"
-    );
-    assert_eq!(r.mock.count(), 21);
+    assert_eq!(fp.playlist_rows.len(), 20);
+    assert!(!fp.playlists_complete);
+    assert_eq!(fp.liked_newest.as_deref(), Some("t"));
+    let lines = r.mock.lines();
+    assert_eq!(lines.len(), 23);
+    assert_eq!(lines[21], "GET /me/tracks?limit=1 HTTP/1.1");
+    assert_eq!(lines[22], "GET /me/albums?limit=1 HTTP/1.1");
 }
 
 #[tokio::test]
 async fn fingerprint_failures_are_the_usual_errors_and_stop_at_once() {
     // Not a page.
-    let r = rig(vec![ok(json!({"nope": 1}))]);
+    let r = rig(vec![me_ok(), ok(json!({"nope": 1}))]);
     assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
-    assert_eq!(r.mock.count(), 1);
+    assert_eq!(r.mock.count(), 2);
     // The liked total is required.
     let r = rig(vec![
+        me_ok(),
         ok(playlist_stamps(&[], json!(null))),
         ok(json!({"items": []})),
     ]);
     assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
+    // The albums total too.
+    let r = rig(vec![
+        me_ok(),
+        ok(playlist_stamps(&[], json!(null))),
+        ok(liked_stamp(0, None)),
+        ok(json!({"items": []})),
+    ]);
+    assert_eq!(r.api.fingerprint().await, Err(Error::UnexpectedShape));
+    assert_eq!(r.mock.count(), 4);
     // A 429 closes the gate for the later calls, as for every request.
     let r = rig(vec![too_many(Some("30"))]);
     assert_eq!(

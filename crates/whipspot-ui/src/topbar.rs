@@ -95,6 +95,8 @@ pub struct TopOut {
     pub hide_rect: Rect,
     /// The provider button's hit rect; `None` when the button is not drawn.
     pub provider_rect: Option<Rect>,
+    /// The search field's box (the first-run tour's card points at it).
+    pub search_rect: Rect,
 }
 
 /// The hit rect of an icon button centred at `c`.
@@ -463,6 +465,7 @@ impl TopBar {
 
         // The search field: the box in the style of the theme, the toolkit's field inside it.
         let f = m.field;
+        out.search_rect = f;
         // While the field has text its right end holds the clear button instead of the key hint.
         let clear = (!self.text.is_empty()).then(|| clear_box(f));
         let keycap =
