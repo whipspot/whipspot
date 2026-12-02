@@ -81,6 +81,7 @@ use shortcuts::Command;
 use skin::SkinLibrary;
 use spectrum::Spectrum;
 use theme::{Look, ThemeId};
+pub use tour::TOUR_VERSION;
 use tour::Tour;
 
 pub use diagnostics::DiagnosticsUi;
@@ -191,6 +192,9 @@ pub struct Force {
     pub queue_drag: Option<QueueDrag>,
     /// The first-run tour's card at this index of its list, shown whatever the saved flag says.
     pub tour: Option<usize>,
+    /// With `tour`: only the cards newer than this tour version count (0: all of them), as a
+    /// launch after the user saw that version.
+    pub tour_since: u32,
     /// The artist page's selected release chip, whatever was clicked.
     pub group: Option<whipspot_core::provider::ReleaseGroup>,
     /// The Search page's selected chip, whatever was clicked.
@@ -264,6 +268,10 @@ pub(crate) struct Anchors {
     pub eye: Option<Rect>,
     pub pill: Option<Rect>,
     pub queue: Option<Rect>,
+    /// The caption's title group (its click rect), drawn in every mode.
+    pub title: Option<Rect>,
+    /// The top bar's search field.
+    pub search: Option<Rect>,
 }
 
 /// What the view starts with (read from the settings file by the composition root).
@@ -273,8 +281,11 @@ pub struct UiPrefs {
     pub quality: StreamQuality,
     /// Hide the browse view when the pointer rests (MD50); on by default.
     pub auto_hide: bool,
-    /// The first-run tour was finished or skipped; it shows once while this is false.
+    /// The first-run tour was finished or skipped (kept for an older build; `tour_version` decides).
     pub tour_seen: bool,
+    /// The newest tour the user saw (D13): the tour runs at launch while this is below
+    /// [`TOUR_VERSION`], with only the cards newer than it (0: all).
+    pub tour_version: u32,
 }
 
 impl Default for UiPrefs {
@@ -284,6 +295,7 @@ impl Default for UiPrefs {
             quality: StreamQuality::default(),
             auto_hide: true,
             tour_seen: false,
+            tour_version: 0,
         }
     }
 }
@@ -304,6 +316,8 @@ pub struct NativeUi {
     auto_hide: bool,
     /// The first-run tour was finished or skipped (saved on exit with the other prefs).
     tour_seen: bool,
+    /// The newest tour the user saw (saved on exit); finishing sets it to [`TOUR_VERSION`].
+    tour_version: u32,
     lune_theme: LuneTheme,
     idle: IdleMachine,
     force: Force,
@@ -368,6 +382,7 @@ impl NativeUi {
             quality_at_start: StreamQuality::default(),
             auto_hide: UiPrefs::default().auto_hide,
             tour_seen: UiPrefs::default().tour_seen,
+            tour_version: UiPrefs::default().tour_version,
             lune_theme: theme::lune_theme(&Look::new(theme::theme(theme_id), None)),
             idle: IdleMachine::new(),
             force: Force::default(),
@@ -441,10 +456,20 @@ impl NativeUi {
         self.quality_at_start = prefs.quality;
         self.auto_hide = prefs.auto_hide;
         self.tour_seen = prefs.tour_seen;
-        if !prefs.tour_seen {
-            self.tour.start();
+        self.tour_version = prefs.tour_version;
+        if prefs.tour_version < TOUR_VERSION {
+            self.tour.start_since(prefs.tour_version);
         }
         self
+    }
+
+    /// Records that the tour ended, if it did: the user has now seen this build's tour (a newer
+    /// build's saved version is not lowered).
+    fn note_tour_finished(&mut self) {
+        if self.tour.take_finished() {
+            self.tour_seen = true;
+            self.tour_version = self.tour_version.max(TOUR_VERSION);
+        }
     }
 
     /// The tab the top bar highlights now (the host reads it on exit to save it).
@@ -497,6 +522,12 @@ impl NativeUi {
     /// Whether the first-run tour was finished or skipped (the host saves it on exit).
     pub fn tour_seen(&self) -> bool {
         self.tour_seen
+    }
+
+    /// The newest first-run tour the user saw (the host saves it on exit). A value above this
+    /// build's own, written by a newer build, is kept.
+    pub fn tour_version(&self) -> u32 {
+        self.tour_version
     }
 
     /// Opens `route` in the browse sheet and brings the sheet up.
@@ -1053,11 +1084,15 @@ impl NativeUi {
             anchors.pill = out.pill_rect;
             anchors.queue = out.queue_rect;
         }
+        // The title's click rect, for the tour's "Now playing" card: the caption is drawn in every
+        // mode, whatever is playing, so the anchor always exists (the tour waits for the sheet).
+        let title_text = title::window_title(&state).text;
+        anchors.title = Some(caption::title_rect(ui, layout.caption, &title_text));
         self.anchors = anchors;
 
         // A forced card is held every frame (its control may come up a few frames late).
         if let Some(i) = self.force.tour {
-            self.tour.show(i);
+            self.tour.show(i, self.force.tour_since);
         }
         // The first-run tour's card, last: above the media control, below the caption and toasts.
         // It is left out while the provider menu is open: the menu opens right under the card's
@@ -1070,9 +1105,7 @@ impl NativeUi {
         {
             ui.request_repaint_at(now + FADE_FRAME);
         }
-        if self.tour.take_finished() {
-            self.tour_seen = true;
-        }
+        self.note_tour_finished();
 
         // Covers that arrived wait for the host's next `images` call: draw again soon; one still
         // fading in from the placeholder asks for frames until it is there.
@@ -1085,7 +1118,6 @@ impl NativeUi {
             self.wake = true;
         }
 
-        let title_text = title::window_title(&state).text;
         caption::draw(ui, layout.caption, &look, &title_text);
         // The title toggles the views while something is current (not during the tour: its cards
         // are for the sheet).
@@ -1337,6 +1369,7 @@ mod tests {
             quality: StreamQuality::Low,
             auto_hide: false,
             tour_seen: true,
+            tour_version: TOUR_VERSION,
         });
         assert_eq!(ui.theme_id(), ThemeId::B);
         assert_eq!(ui.stream_quality(), StreamQuality::Low);
@@ -1351,6 +1384,72 @@ mod tests {
         assert!(NativeUi::new(chrome, Tab::Home).auto_hide());
     }
 
+    fn with_tour_version(tour_version: u32) -> NativeUi {
+        let chrome = Chrome {
+            drawn_caption: false,
+            title_inset: 0.0,
+        };
+        NativeUi::new(chrome, Tab::Home).with_prefs(UiPrefs {
+            tour_seen: tour_version > 0,
+            tour_version,
+            ..UiPrefs::default()
+        })
+    }
+
+    /// The anchors of a window with every card's control drawn.
+    fn every_anchor() -> Anchors {
+        let r = |x: f32| Some(Rect::new(x, 10.0, 32.0, 32.0));
+        Anchors {
+            provider: r(10.0),
+            gear: r(60.0),
+            eye: r(110.0),
+            pill: r(160.0),
+            queue: r(210.0),
+            title: r(300.0),
+            search: r(400.0),
+        }
+    }
+
+    #[test]
+    fn the_tour_at_launch_follows_the_saved_version() {
+        let a = every_anchor();
+        // Never seen: all seven cards.
+        let mut fresh = with_tour_version(0);
+        assert!(fresh.tour.running());
+        assert_eq!(fresh.tour.view(&a, true).map(|v| (v.n, v.m)), Some((1, 7)));
+        // Saw the first five: the two new cards only, counted among themselves.
+        let mut old = with_tour_version(1);
+        assert!(old.tour.running());
+        assert_eq!(old.tour.view(&a, true).map(|v| (v.n, v.m)), Some((1, 2)));
+        // The app's version, or a newer build's: no tour, and the saved version is kept.
+        for v in [TOUR_VERSION, TOUR_VERSION + 5] {
+            let ui = with_tour_version(v);
+            assert!(!ui.tour.running(), "version {v}");
+            assert_eq!(ui.tour_version(), v);
+        }
+    }
+
+    #[test]
+    fn finishing_the_tour_reports_the_current_version_and_never_lowers_a_newer_one() {
+        // A sheet with no card's control drawn but the gear ends the tour at once, as Done does.
+        let bare = Anchors {
+            gear: every_anchor().gear,
+            ..Anchors::default()
+        };
+        let mut ui = with_tour_version(1);
+        assert_eq!(ui.tour_version(), 1);
+        assert_eq!(ui.tour.view(&bare, true), None);
+        ui.note_tour_finished();
+        assert!(ui.tour_seen());
+        assert_eq!(ui.tour_version(), TOUR_VERSION);
+        // A tour that ends on a newer build's saved version does not lower it.
+        let mut newer = with_tour_version(TOUR_VERSION + 5);
+        newer.tour.start_since(TOUR_VERSION);
+        assert_eq!(newer.tour.view(&bare, true), None);
+        newer.note_tour_finished();
+        assert_eq!(newer.tour_version(), TOUR_VERSION + 5);
+    }
+
     fn shell() -> NativeUi {
         let chrome = Chrome {
             drawn_caption: true,
@@ -1358,6 +1457,7 @@ mod tests {
         };
         NativeUi::new(chrome, Tab::Home).with_prefs(UiPrefs {
             tour_seen: true,
+            tour_version: TOUR_VERSION,
             ..UiPrefs::default()
         })
     }

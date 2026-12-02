@@ -99,6 +99,12 @@ pub struct Settings {
     pub replay_gain: String,
     /// The first-run tour was finished or skipped; missing loads as `false`, so every install sees it once.
     pub tour_seen: bool,
+    /// The newest first-run tour this install has seen (D13): 0 none, 1 the first five cards, 2 the
+    /// title and search cards too. Missing loads as 1 when `tour_seen` is true, else 0; a value above
+    /// the app's own (a newer build wrote it) is kept and means "seen". `tour_seen` stays written for
+    /// an older build.
+    #[serde(default = "tour_version_missing")]
+    pub tour_version: u32,
     /// The Spotify Connect speaker is on (D7, D8): on by default, and it runs only while the
     /// Playback login is stored. Saved from the Accounts step's state at exit.
     pub spotify_connect: bool,
@@ -171,6 +177,7 @@ impl Default for Settings {
             library_provider: None,
             replay_gain: REPLAY_GAIN_OFF.to_owned(),
             tour_seen: false,
+            tour_version: 0,
             spotify_connect: true,
             connect_device_id: None,
         }
@@ -306,6 +313,9 @@ impl Settings {
     /// finite and within ±[`EQ_MAX_DB`] (a non-finite one becomes 0 dB); the band list is exactly
     /// [`BAND_COUNT`] long, padded with 0 dB or cut, so a short list keeps the rest of the file.
     fn normalise(&mut self) {
+        if self.tour_version == TOUR_VERSION_MISSING {
+            self.tour_version = u32::from(self.tour_seen);
+        }
         if self.output_mode != OUTPUT_MODE_EXCLUSIVE {
             self.output_mode = OUTPUT_MODE_SHARED.to_owned();
         }
@@ -408,6 +418,14 @@ impl Settings {
 
 /// Reads the balance as a wide integer so a value outside `i8` (such as 250) clamps to
 /// `-100..=100` instead of failing the whole file.
+/// What `tour_version` holds after a load that found no such key; [`Settings::normalise`] turns it
+/// into 1 or 0 by `tour_seen` (it cannot be known while the struct is being read).
+const TOUR_VERSION_MISSING: u32 = u32::MAX;
+
+fn tour_version_missing() -> u32 {
+    TOUR_VERSION_MISSING
+}
+
 fn clamped_balance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
     let v = i64::deserialize(d)?;
     Ok(v.clamp(-i64::from(MAX_BALANCE), i64::from(MAX_BALANCE)) as i8)
@@ -515,6 +533,7 @@ mod tests {
             library_provider: Some("local".to_owned()),
             replay_gain: REPLAY_GAIN_ALBUM.to_owned(),
             tour_seen: true,
+            tour_version: 7,
             spotify_connect: false,
             connect_device_id: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
         };
@@ -948,6 +967,46 @@ mod tests {
     }
 
     #[test]
+    fn tour_version_follows_tour_seen_when_missing_and_is_kept_when_present() {
+        assert_eq!(Settings::default().tour_version, 0);
+        let v = |name: &str, text: &[u8]| load_text(name, text).tour_version;
+        assert_eq!(v("tv-none", br#"{"version":1}"#), 0);
+        assert_eq!(v("tv-seen", br#"{"version":1,"tour_seen":true}"#), 1);
+        assert_eq!(
+            v(
+                "tv-two",
+                br#"{"version":1,"tour_seen":true,"tour_version":2}"#
+            ),
+            2
+        );
+        assert_eq!(
+            v(
+                "tv-newer",
+                br#"{"version":1,"tour_seen":true,"tour_version":7}"#
+            ),
+            7
+        );
+        assert_eq!(v("tv-zero", br#"{"version":1,"tour_version":0}"#), 0);
+    }
+
+    #[test]
+    fn a_save_writes_both_tour_keys_and_a_newer_version_survives_it() {
+        let scratch = Scratch::new("tour-keys");
+        let paths = AppPaths::under(&scratch.0);
+        let saved = Settings {
+            tour_seen: true,
+            tour_version: 7,
+            ..Settings::default()
+        };
+        saved.save(&paths).unwrap();
+        let text = fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(text.contains("\"tour_seen\": true"), "{text}");
+        assert!(text.contains("\"tour_version\": 7"), "{text}");
+        let (loaded, _) = Settings::load(&paths);
+        assert_eq!(loaded.tour_version, 7);
+    }
+
+    #[test]
     fn connect_settings_default_on_and_an_older_file_loads_with_the_defaults() {
         let defaults = Settings::default();
         assert!(defaults.spotify_connect);
@@ -1202,6 +1261,7 @@ mod tests {
             library_provider: maybe(rng).then(|| random_text(rng)),
             replay_gain: ["off", "track", "album", "", "loud"][rng.below(5)].to_owned(),
             tour_seen: maybe(rng),
+            tour_version: rng.below(5) as u32,
             spotify_connect: maybe(rng),
             connect_device_id: maybe(rng).then(|| {
                 if maybe(rng) {

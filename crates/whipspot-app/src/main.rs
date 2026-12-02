@@ -395,6 +395,7 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         quality,
         auto_hide: settings.auto_hide,
         tour_seen: settings.tour_seen,
+        tour_version: settings.tour_version,
     };
     let folder = paths.map(|p| p.skins_dir().display().to_string());
     // The tray icon's menu chooses from the same library; its Skin row needs the skins folder.
@@ -498,6 +499,7 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
     settings.stream_quality = view.stream_quality().key().to_owned();
     settings.auto_hide = view.auto_hide();
     settings.tour_seen = view.tour_seen();
+    settings.tour_version = view.tour_version();
     settings.last_view = view.tab().key().to_owned();
     save_skin(&mut settings, skin_ui.kept_report());
     settings.window.maximized = report.maximized;

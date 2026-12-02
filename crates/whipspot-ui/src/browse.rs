@@ -414,6 +414,7 @@ impl Browse {
             provider: out.provider_rect,
             gear: Some(out.gear_rect),
             eye: Some(out.hide_rect),
+            search: Some(out.search_rect),
             ..Anchors::default()
         };
         if let Some(id) = out.provider {
