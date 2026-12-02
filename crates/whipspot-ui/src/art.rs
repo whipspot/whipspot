@@ -1199,4 +1199,57 @@ mod tests {
         assert_eq!(wide.len(), 7 * 3 * 4);
         assert!(wide.iter().all(|&v| v == 50));
     }
+
+    /// The first-play diagnosis (step 11): what one new 640 px cover costs the UI thread
+    /// (accent, luma, both variants as `sync` prepares them). Prints, never asserts. Run with
+    /// `cargo test --release -p whipspot-ui -- --ignored --nocapture timing_cover_prepare`.
+    #[test]
+    #[ignore = "timing probe: prints numbers, run by hand"]
+    fn timing_cover_prepare_640() {
+        use std::time::Instant;
+        const SIDE: u32 = 640;
+        // A varied picture, so nothing is uniform enough to be cheap.
+        let rgba: Vec<u8> = (0..SIDE * SIDE)
+            .flat_map(|i| {
+                let (x, y) = (i % SIDE, i / SIDE);
+                [(x * 7 + y) as u8, (y * 5 + x / 3) as u8, (x ^ y) as u8, 255]
+            })
+            .collect();
+        let image = ArtImage::new(SIDE, SIDE, rgba).unwrap();
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mut rows: Vec<[f64; 5]> = Vec::new();
+        for _ in 0..7 {
+            let t = Instant::now();
+            let a = cover_accent(image.rgba(), SIDE, SIDE);
+            let accent = ms(t);
+            let t = Instant::now();
+            let l = cover_luma(image.rgba(), SIDE, SIDE);
+            let luma = ms(t);
+            let t = Instant::now();
+            let plain = prepare(&image, Variant::Plain, SIDE);
+            let plain_ms = ms(t);
+            let t = Instant::now();
+            let soft = prepare(&image, Variant::Soft, SIDE);
+            let soft_ms = ms(t);
+            std::hint::black_box((a, l, plain, soft));
+            rows.push([
+                accent,
+                luma,
+                plain_ms,
+                soft_ms,
+                accent + luma + plain_ms + soft_ms,
+            ]);
+        }
+        let first = rows[0];
+        let mut sorted = rows.clone();
+        sorted.sort_by(|a, b| a[4].total_cmp(&b[4]));
+        let median = sorted[sorted.len() / 2];
+        for (name, r) in [("first", first), ("median of 7", median)] {
+            println!(
+                "cover 640 px {name}: accent {:.2} ms, luma {:.2} ms, plain {:.2} ms, \
+                 soft {:.2} ms, total {:.2} ms",
+                r[0], r[1], r[2], r[3], r[4]
+            );
+        }
+    }
 }

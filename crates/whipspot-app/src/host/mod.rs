@@ -126,6 +126,7 @@ fn make_surface(
             *none = Some(Shared {
                 gpu,
                 text: fonts::text_cache(system_fonts),
+                slow: frame::SlowFrames::default(),
             });
             Ok(raw)
         }
@@ -339,6 +340,8 @@ enum HostEvent {
 struct Shared {
     gpu: Gpu,
     text: TextCache,
+    /// The slow-frame log (debug level, numbers only).
+    slow: frame::SlowFrames,
 }
 
 /// What draws into a window.
@@ -820,10 +823,12 @@ impl<'p, 'a> App<'p, 'a> {
         let maximized = win.maximized;
         view.set_maximized(maximized);
         let input = win.translator.take(self.start.elapsed());
+        let built_at = Instant::now();
         view.images(&mut shared.gpu);
         let (scene, out) = win
             .ui
             .run(&input, &mut shared.text, &mut *view, self.player);
+        let build = built_at.elapsed();
         let close = win.output.apply(&win.window, &out, scale as f32);
         let toggles = view.take_toggles();
         let proposal = view.title(self.player);
@@ -841,6 +846,14 @@ impl<'p, 'a> App<'p, 'a> {
         win.window.pre_present_notify();
         win.surface.present(&shared.gpu, frame);
         shared.gpu.end_frame(&mut shared.text);
+        let drawn_at = Instant::now();
+        shared.slow.record(
+            build,
+            drawn_at
+                .saturating_duration_since(built_at)
+                .saturating_sub(build),
+            drawn_at,
+        );
         let (flow, redraw) = control_flow(out.repaint, self.start);
         // A minimised window schedules nothing: it redraws on restore.
         let minimized = win.minimized();

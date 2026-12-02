@@ -171,12 +171,20 @@ impl PlayerHost {
 
     /// Token -> session. On failure also publishes an `error` event so a UI that is only
     /// listening to events can leave its "waiting" state; the command still returns the error.
-    async fn ensure_ready(&self) -> Result<(), Error> {
+    ///
+    /// `why` is a fixed word for the debug log of how long the session took ("on play", ...).
+    async fn ensure_ready(&self, why: &'static str) -> Result<(), Error> {
         if self.backend.session_state() == SessionState::Valid {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let _g = self.connect_lock.lock().await;
         let result = self.connect_locked().await;
+        log::debug!(
+            "spotify playback: session {} in {} ms ({why})",
+            if result.is_ok() { "ready" } else { "failed" },
+            started.elapsed().as_millis()
+        );
         if let Err(e) = &result {
             log::warn!("spotify playback: session not ready: {e}");
             self.emit(UiEvent::error(e.to_string()));
@@ -187,11 +195,11 @@ impl PlayerHost {
     /// For commands that only make sense once a track has been loaded: `Ok(false)` when no session
     /// was ever opened (nothing to control, nothing is touched), otherwise as [`Self::ensure_ready`]
     /// (a session that died is replaced).
-    async fn ensure_existing_session(&self) -> Result<bool, Error> {
+    async fn ensure_existing_session(&self, why: &'static str) -> Result<bool, Error> {
         if self.backend.session_state() == SessionState::None {
             return Ok(false);
         }
-        self.ensure_ready().await.map(|()| true)
+        self.ensure_ready(why).await.map(|()| true)
     }
 
     async fn connect_locked(&self) -> Result<(), Error> {
@@ -234,7 +242,7 @@ impl PlayerHost {
             return Err(Error::InvalidUri);
         };
         log::debug!("spotify playback: load {uri} play={play} at {position_ms} ms");
-        self.ensure_ready().await?;
+        self.ensure_ready("on play").await?;
         let r = self.backend.load(&uri, play, position_ms);
         if let Err(e) = &r {
             log::warn!("spotify playback: load failed: {e}");
@@ -244,7 +252,7 @@ impl PlayerHost {
 
     /// Resume. No session yet means nothing is loaded: a no-op, never a connect.
     pub async fn play(&self) -> Result<(), Error> {
-        if !self.ensure_existing_session().await? {
+        if !self.ensure_existing_session("on resume").await? {
             return Ok(());
         }
         self.backend.play();
@@ -266,7 +274,7 @@ impl PlayerHost {
 
     /// As [`PlayerHost::play`]: a no-op without a session.
     pub async fn seek(&self, position_ms: u32) -> Result<(), Error> {
-        if !self.ensure_existing_session().await? {
+        if !self.ensure_existing_session("on seek").await? {
             return Ok(());
         }
         self.backend.seek(position_ms);
