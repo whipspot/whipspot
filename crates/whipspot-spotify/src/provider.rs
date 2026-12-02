@@ -10,6 +10,7 @@ use tokio::sync::{Notify, broadcast};
 
 use crate::{
     auth_manager::{AuthManager, LoginState, SlotBackend},
+    cache::LibraryCache,
     connect::{
         ConnectHost, ConnectOptions, HostCfg,
         backend::{ConnectBackend, LibrespotConnect},
@@ -81,6 +82,8 @@ pub struct SpotifyProvider {
     pub(super) api: Arc<WebApi>,
     /// Notices a library changed elsewhere (D12); sends `LibraryChanged`.
     pub(super) watch: Arc<LibraryWatch>,
+    /// The library cache, when built [`SpotifyProvider::with_library_cache`].
+    pub(super) cache: Option<Arc<LibraryCache>>,
     /// What `host` is built on, kept so [`SpotifyProvider::with_quality`] can rebuild it.
     source: SourceWriter,
     events: broadcast::Sender<UiEvent>,
@@ -138,6 +141,7 @@ impl SpotifyProvider {
             host,
             api,
             watch,
+            cache: None,
             source,
             events,
             output,
@@ -161,6 +165,19 @@ impl SpotifyProvider {
         if let Some(c) = &self.connect {
             c.set_quality(quality);
         }
+        self
+    }
+
+    /// Keep the library lists in memory and, once complete, on disk under
+    /// `<cache_dir>/spotify-library` (D1 of liked-cache), per account. Touches nothing until the
+    /// first library call.
+    pub fn with_library_cache(mut self, cache_dir: &std::path::Path) -> Self {
+        self.cache = Some(LibraryCache::new(
+            cache_dir.join("spotify-library"),
+            self.api.clone(),
+            self.auth.web(),
+            self.events.clone(),
+        ));
         self
     }
 
@@ -249,6 +266,13 @@ impl SpotifyProvider {
 
 #[cfg(test)]
 impl SpotifyProvider {
+    /// The provider over a given Web API client (tests); call before
+    /// [`SpotifyProvider::with_library_cache`].
+    pub(crate) fn with_api(mut self, api: Arc<WebApi>) -> Self {
+        self.api = api;
+        self
+    }
+
     /// The provider over a scripted player backend (tests).
     pub(crate) fn with_player_backend(
         mut self,
@@ -1034,10 +1058,11 @@ mod tests {
         }
         let id = "1QkGCYuU2hrwb32Ku0nXYg";
         bad(lib.playlist_items(id, u32::MAX).await.unwrap_err());
-        bad(lib.album_tracks(id, 2000).await.unwrap_err());
-        bad(lib.liked_tracks(2000).await.unwrap_err());
-        bad(lib.playlists(2000).await.unwrap_err());
-        bad(lib.albums(2000).await.unwrap_err());
+        let cap = crate::webapi::LIBRARY_MAX_ROWS;
+        bad(lib.album_tracks(id, cap).await.unwrap_err());
+        bad(lib.liked_tracks(cap).await.unwrap_err());
+        bad(lib.playlists(cap).await.unwrap_err());
+        bad(lib.albums(cap).await.unwrap_err());
         for q in ["", "   ", "a\nb", &"x".repeat(201)] {
             bad(lib.search(q, 0).await.unwrap_err());
         }

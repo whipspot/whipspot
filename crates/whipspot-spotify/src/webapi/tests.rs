@@ -35,13 +35,13 @@ const CLIENT_ID: &str = "0123456789abcdef0123456789abcdef";
 
 // ---------------------------------------------------------------- mock server
 
-struct Canned {
+pub(crate) struct Canned {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: String,
 }
 
-fn ok(body: serde_json::Value) -> Canned {
+pub(crate) fn ok(body: serde_json::Value) -> Canned {
     Canned {
         status: 200,
         headers: vec![],
@@ -49,7 +49,7 @@ fn ok(body: serde_json::Value) -> Canned {
     }
 }
 
-fn status(code: u16) -> Canned {
+pub(crate) fn status(code: u16) -> Canned {
     Canned {
         status: code,
         headers: vec![],
@@ -77,8 +77,8 @@ struct Recorded {
     content_length: Option<String>,
 }
 
-struct Mock {
-    base: String,
+pub(crate) struct Mock {
+    pub(crate) base: String,
     port: u16,
     hits: Arc<Mutex<Vec<Recorded>>>,
     stop: Arc<AtomicBool>,
@@ -87,12 +87,17 @@ struct Mock {
 
 impl Mock {
     fn start(script: Vec<Canned>) -> Mock {
+        let mut script: VecDeque<Canned> = script.into();
+        Mock::route(move |_| script.pop_front().unwrap_or_else(|| status(599)))
+    }
+
+    /// A mock that answers each request with `route(request line)`.
+    pub(crate) fn route(mut route: impl FnMut(&str) -> Canned + Send + 'static) -> Mock {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (h, s) = (hits.clone(), stop.clone());
-        let mut script: VecDeque<Canned> = script.into();
         let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if s.load(SeqCst) {
@@ -102,8 +107,8 @@ impl Mock {
                 let Some(rec) = read_request(&mut conn) else {
                     continue;
                 };
+                let c = route(&rec.request_line);
                 h.lock().unwrap().push(rec);
-                let c = script.pop_front().unwrap_or_else(|| status(599));
                 let mut out = format!("HTTP/1.1 {} X\r\n", c.status);
                 for (k, v) in &c.headers {
                     out.push_str(&format!("{k}: {v}\r\n"));
@@ -125,7 +130,7 @@ impl Mock {
         }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.hits
             .lock()
             .unwrap()
@@ -180,11 +185,42 @@ fn read_request(conn: &mut TcpStream) -> Option<Recorded> {
 // ---------------------------------------------------------------- token fake and rig
 
 /// Web slot backend: tokens are `web-access-<n>`; refresh failures can be scripted.
-struct FakeWeb {
+pub(crate) struct FakeWeb {
     refreshes: AtomicUsize,
     errors: Mutex<VecDeque<TokenError>>,
     /// Scopes named in each token response (empty = no `scope` field).
     scopes: Mutex<Vec<String>>,
+}
+
+impl FakeWeb {
+    /// A backend whose refreshes all succeed.
+    pub(crate) fn new() -> Arc<FakeWeb> {
+        Arc::new(FakeWeb {
+            refreshes: AtomicUsize::new(0),
+            errors: Mutex::default(),
+            scopes: Mutex::default(),
+        })
+    }
+}
+
+/// A [`WebApi`] on `tokens` against `base` with the production gap and a sleeper that records
+/// each wait and moves a fake clock by it (nothing really sleeps), and the recorded waits.
+pub(crate) fn paced_api(tokens: WebTokens, base: String) -> (WebApi, Arc<Mutex<Vec<Duration>>>) {
+    let clock = Arc::new(Clock {
+        base: Instant::now(),
+        offset_ms: AtomicUsize::new(0),
+    });
+    let c = clock.clone();
+    let now: super::Clock =
+        Arc::new(move || c.base + Duration::from_millis(c.offset_ms.load(SeqCst) as u64));
+    let sleeps: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let log = sleeps.clone();
+    let sleeper: pace::Sleeper = Arc::new(move |d| {
+        log.lock().unwrap().push(d);
+        clock.offset_ms.fetch_add(d.as_millis() as usize, SeqCst);
+        Box::pin(async {})
+    });
+    (WebApi::for_test_paced(tokens, base, now, sleeper), sleeps)
 }
 
 impl SlotBackend for FakeWeb {

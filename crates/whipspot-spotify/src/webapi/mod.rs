@@ -359,6 +359,18 @@ impl WebApi {
         model::parse_track_page(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
     }
 
+    /// [`WebApi::liked_tracks`] with each entry's `added_at` (the library cache's walks).
+    pub(crate) async fn liked_page(&self, offset: u32) -> Result<model::LikedPage, Error> {
+        check_offset(offset, LIBRARY_MAX_ROWS)?;
+        let v = self
+            .get(
+                &format!("/me/tracks?limit={PAGE_SIZE}&offset={offset}"),
+                Forbidden::AccessDenied,
+            )
+            .await?;
+        model::parse_liked_page(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
+    }
+
     /// One page of the user's saved albums (`user-library-read`).
     pub async fn saved_albums(&self, offset: u32) -> Result<AlbumPage, Error> {
         check_offset(offset, LIBRARY_MAX_ROWS)?;
@@ -720,7 +732,6 @@ impl WebApi {
 
     /// The pause between the pages of a background walk ([`pace::BULK_GAP`]), through the same
     /// sleeper as the request spacing.
-    #[allow(dead_code)] // used by the cache's walks (step 3)
     pub(crate) async fn bulk_pause(&self) {
         (self.sleeper)(pace::BULK_GAP).await;
     }
@@ -826,4 +837,4 @@ async fn read_json(mut resp: reqwest::Response) -> Result<Value, Error> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

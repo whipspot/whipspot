@@ -229,6 +229,44 @@ pub fn parse_track_page(page: &Value, offset: u32) -> Result<TrackPage, Unexpect
     parse_tracks(page, offset, LIBRARY_MAX_ROWS, entry_object)
 }
 
+/// A page of liked songs with each entry's `added_at` (the cache's merge key, D4 of
+/// liked-cache): one slot per entry of the page, in order, `None` where the entry was skipped (the
+/// same rules as [`parse_track_page`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikedPage {
+    pub entries: Vec<Option<(Track, Option<String>)>>,
+    pub next_offset: Option<u32>,
+    pub total: Option<u32>,
+    pub truncated: bool,
+}
+
+/// Parse a page of `/me/tracks` keeping each entry's `added_at` (capped like a stamp).
+pub fn parse_liked_page(page: &Value, offset: u32) -> Result<LikedPage, UnexpectedShape> {
+    let Frame {
+        entries,
+        next_offset,
+        total,
+        truncated,
+    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
+    let entries = entries
+        .iter()
+        .map(|e| {
+            let track = entry_object(e).and_then(parse_track)?;
+            let added = e
+                .get("added_at")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().take(MAX_STAMP_CHARS).collect());
+            Some((track, added))
+        })
+        .collect();
+    Ok(LikedPage {
+        entries,
+        next_offset,
+        total,
+        truncated,
+    })
+}
+
 /// Parse a page whose entries are track objects themselves (`/albums/{id}/tracks`). A simplified
 /// track has no `album` object, so `album` comes back empty; the caller knows the album.
 pub fn parse_album_tracks_page(page: &Value, offset: u32) -> Result<TrackPage, UnexpectedShape> {

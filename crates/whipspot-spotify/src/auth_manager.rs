@@ -154,6 +154,14 @@ impl WebTokens {
         g.as_ref().map(|list| list.iter().any(|s| s == scope))
     }
 
+    /// Whether a Web login is stored (D8 of liked-cache): true while an access token is cached,
+    /// else after one credential-store read of the Web refresh account that found it. A store
+    /// error reads as false. May block on the store: call off the async workers.
+    pub fn login_stored(&self) -> bool {
+        let slot = &self.0.web;
+        slot.cached().is_some() || matches!(slot.store.get(slot.refresh_account), Ok(Some(_)))
+    }
+
     /// Forget that `scope` was granted (a write was refused with 403): a known list loses it,
     /// an unknown one becomes known-empty. The next token response replaces it.
     pub fn forget_scope(&self, scope: &str) {
