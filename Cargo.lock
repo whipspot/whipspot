@@ -2976,7 +2976,7 @@ dependencies = [
 [[package]]
 name = "lunepack"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "lunepack-codec-lzma",
  "lunepack-core",
@@ -2996,7 +2996,7 @@ dependencies = [
 [[package]]
 name = "lunepack-codec-lzma"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "lunepack-core",
  "lzma-rust2",
@@ -3005,7 +3005,7 @@ dependencies = [
 [[package]]
 name = "lunepack-core"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "base64 0.22.1",
  "semver",
@@ -3018,7 +3018,7 @@ dependencies = [
 [[package]]
 name = "lunepack-crypto"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
@@ -3030,7 +3030,7 @@ dependencies = [
 [[package]]
 name = "lunepack-fs"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "fs4",
  "libc",
@@ -3040,7 +3040,7 @@ dependencies = [
 [[package]]
 name = "lunepack-http"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "http",
  "hyper-util",
@@ -3056,7 +3056,7 @@ dependencies = [
 [[package]]
 name = "lunepack-os-linux"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "libc",
  "lunepack-core",
@@ -3065,7 +3065,7 @@ dependencies = [
 [[package]]
 name = "lunepack-os-macos"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "core-foundation 0.10.1",
  "libc",
@@ -3076,7 +3076,7 @@ dependencies = [
 [[package]]
 name = "lunepack-os-windows"
 version = "0.1.0"
-source = "git+https://github.com/lune-rs/lunepack?rev=be29be066341c52a1af95f9f6d7d30cabe2cba35#be29be066341c52a1af95f9f6d7d30cabe2cba35"
+source = "git+https://github.com/lune-rs/lunepack?rev=394cc1a3ca68a87e228bf0048f6bd58037151a44#394cc1a3ca68a87e228bf0048f6bd58037151a44"
 dependencies = [
  "lunepack-core",
  "tracing",

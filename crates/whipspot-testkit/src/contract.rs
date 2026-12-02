@@ -335,16 +335,17 @@ pub async fn run_remote_contract(p: Arc<dyn Provider>) {
 ///
 /// | method | case |
 /// |---|---|
-/// | `info` | valid id; non-empty name; same twice; auth step ids and input names unique; `likes` and `search` imply `library`; `library` matches `library().is_some()` |
+/// | `info` | valid id; non-empty name; same twice; auth step ids and input names unique; `likes`, `search`, `search_albums` and `search_playlists` imply `library`; `library` matches `library().is_some()` |
 /// | `image_hosts` | each host is lowercase, non-empty, no scheme or path |
 /// | registry | a fresh registry accepts it; a second registration is `Duplicate` |
 /// | `auth.status` | one entry per step, `LoggedOut` for every login step (a switch step may start on); the same twice |
 /// | `auth.logout` | every step is Ok and leaves itself and every login step `LoggedOut`; twice is Ok |
 /// | `auth.prefill` | an unknown step and input never panics: Ok or a fixed error |
-/// | `library.*` | logged out: `playlists`, `liked_tracks`, `playlist_items`, `albums`, `album_tracks`, `search` are errors with a fixed text (the same twice); a provider with no login steps (none, or only switches) is always ready, so each call there is Ok or an error with a fixed text |
+/// | `library.*` | logged out: `playlists`, `liked_tracks`, `playlist_items`, `albums`, `album_tracks`, `search`, `search_albums`, `search_playlists` are errors with a fixed text (the same twice); a provider with no login steps (none, or only switches) is always ready, so each call there is Ok or an error with a fixed text |
 /// | `library.check_changes` | returns within 5 s |
 /// | `library.liked`, `set_liked`, `can_change_likes` | `caps.likes` off: the first two are errors and the last is false; on: `liked` is an error or one answer per uri |
-/// | `caps` | `explore` needs `library`; `save_albums` needs `likes` |
+/// | `caps` | `explore`, `search_albums` and `search_playlists` need `library`; `save_albums` needs `likes` |
+/// | `library.search_albums`, `search_playlists` | the flag off: an error with a fixed text |
 /// | `library.artist`, `album`, `artist_releases` | an empty, a malformed, a foreign-scheme and a wrong-kind uri is an error with a fixed text, never a panic (with `explore` off the default is that error) |
 ///
 /// Playback and the logged-in library are in [`run_provider_playback_contract`] and
@@ -383,6 +384,14 @@ pub async fn run_provider_contract(p: Arc<dyn Provider>) {
     assert!(
         !info.caps.explore || info.caps.library,
         "provider contract: caps.explore needs caps.library"
+    );
+    assert!(
+        !info.caps.search_albums || info.caps.library,
+        "provider contract: caps.search_albums needs caps.library"
+    );
+    assert!(
+        !info.caps.search_playlists || info.caps.library,
+        "provider contract: caps.search_playlists needs caps.library"
     );
     assert!(
         !info.caps.save_albums || info.caps.likes,
@@ -513,6 +522,8 @@ pub async fn run_provider_contract(p: Arc<dyn Provider>) {
                 ("albums", lib.albums(0).await.err()),
                 ("album_tracks", lib.album_tracks("", 0).await.err()),
                 ("search", lib.search("", 0).await.err()),
+                ("search_albums", lib.search_albums("", 0).await.err()),
+                ("search_playlists", lib.search_playlists("", 0).await.err()),
             ];
             for (name, error) in errors {
                 match error {
@@ -525,6 +536,29 @@ pub async fn run_provider_contract(p: Arc<dyn Provider>) {
                         "provider contract: {name} while logged out is an error (call {round})"
                     ),
                 }
+            }
+        }
+        // A kind the provider does not declare cannot be searched.
+        if !info.caps.search_albums {
+            match lib.search_albums("x", 0).await {
+                Err(e) => assert_fixed_text(
+                    &e.message,
+                    "provider contract: search_albums without its flag",
+                ),
+                Ok(_) => panic!(
+                    "provider contract: search_albums without caps.search_albums is an error"
+                ),
+            }
+        }
+        if !info.caps.search_playlists {
+            match lib.search_playlists("x", 0).await {
+                Err(e) => assert_fixed_text(
+                    &e.message,
+                    "provider contract: search_playlists without its flag",
+                ),
+                Ok(_) => panic!(
+                    "provider contract: search_playlists without caps.search_playlists is an error"
+                ),
             }
         }
         // Fixed texts: the same call gives the same kind and message.
@@ -702,6 +736,7 @@ where
 /// | `library.playlists`, `albums`, `liked_tracks` | the walk ends, ids and uris are unique, images <= `MAX_IMAGES`, `total` (when given) covers what was read |
 /// | `library.playlist_items`, `album_tracks` | a readable playlist and an album list named tracks (an unreadable playlist is `NotReadable`); an unknown id is an error |
 /// | `library.search` | an existing track name finds it; a nonsense query finds nothing |
+/// | `library.search_albums`, `search_playlists` | with the flag: a known album or playlist name finds it (walked: `next_offset` moves forward, each id once), a nonsense query finds nothing, an empty query is an empty page or an error |
 /// | `library.artist`, `album`, `artist_releases` | with `caps.explore`: every artist and album ref of the walked tracks and albums (at most `MAX_ARTISTS` per item, at least one of each seen) resolves through the registry to this provider and opens: `artist(uri).artist.uri == uri`, popular <= `MAX_POPULAR`, images <= `MAX_IMAGES`, releases walk unique by uri, each group's kinds match (Albums: album or compilation, Singles: single, AppearsOn: appears-on); `album(uri).album.uri == uri` and lists tracks; a bad uri is an error |
 /// | `library.liked`, `set_liked` | with `caps.save_albums`: an album uri answers one bool and, when `can_change_likes`, set then read back, both ways |
 /// | `library.liked` | one answer per uri; an unsaved uri is `false` |
@@ -919,6 +954,81 @@ async fn session_library(p: &Arc<dyn Provider>, info: &ProviderInfo, lib: &dyn L
         nothing.is_empty(),
         "session contract: a nonsense search finds nothing"
     );
+
+    if info.caps.search_albums {
+        let wanted = &albums[0];
+        let found = walk("search_albums", |o| async move {
+            lib.search_albums(&wanted.name, o)
+                .await
+                .map(|p| (p.items, p.next_offset))
+        })
+        .await;
+        assert!(
+            found.iter().any(|a| a.id == wanted.id),
+            "session contract: search_albums finds a known album by name"
+        );
+        let mut ids: Vec<&str> = found.iter().map(|a| a.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            found.len(),
+            "session contract: search_albums lists each album once"
+        );
+        let nothing = walk("search_albums nothing", |o| async move {
+            lib.search_albums("zzzz-no-such-album-zzzz", o)
+                .await
+                .map(|p| (p.items, p.next_offset))
+        })
+        .await;
+        assert!(
+            nothing.is_empty(),
+            "session contract: a nonsense album search finds nothing"
+        );
+        if let Ok(page) = lib.search_albums("", 0).await {
+            assert!(
+                page.items.is_empty(),
+                "session contract: an empty album search is an empty page or an error"
+            );
+        }
+    }
+    if info.caps.search_playlists {
+        let wanted = &playlists[0];
+        let found = walk("search_playlists", |o| async move {
+            lib.search_playlists(&wanted.name, o)
+                .await
+                .map(|p| (p.items, p.next_offset))
+        })
+        .await;
+        assert!(
+            found.iter().any(|p| p.id == wanted.id),
+            "session contract: search_playlists finds a known playlist by name"
+        );
+        let mut ids: Vec<&str> = found.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            found.len(),
+            "session contract: search_playlists lists each playlist once"
+        );
+        let nothing = walk("search_playlists nothing", |o| async move {
+            lib.search_playlists("zzzz-no-such-playlist-zzzz", o)
+                .await
+                .map(|p| (p.items, p.next_offset))
+        })
+        .await;
+        assert!(
+            nothing.is_empty(),
+            "session contract: a nonsense playlist search finds nothing"
+        );
+        if let Ok(page) = lib.search_playlists("", 0).await {
+            assert!(
+                page.items.is_empty(),
+                "session contract: an empty playlist search is an empty page or an error"
+            );
+        }
+    }
 
     if info.caps.explore {
         let seen: Vec<&Track> = liked_tracks

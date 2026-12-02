@@ -43,10 +43,10 @@ const SECTION_GAP: f32 = 30.0;
 /// The Popular table's top below its heading.
 const POPULAR_TOP: f32 = 36.0;
 /// Chips: height, text size, padding each side and the gap between.
-const CHIP_H: f32 = 32.0;
+pub(crate) const CHIP_H: f32 = 32.0;
 const CHIP_TEXT: f32 = 13.0;
 const CHIP_PAD: f32 = 16.0;
-const CHIP_GAP: f32 = 8.0;
+pub(crate) const CHIP_GAP: f32 = 8.0;
 /// The tiles' top below the chips, and the page's end padding.
 const TILES_TOP: f32 = 24.0;
 const BOTTOM_PAD: f32 = 36.0;
@@ -88,6 +88,10 @@ pub(crate) struct ArtistOut {
     /// The release tile (its index in the selected group's list) to open or play.
     pub open: Option<usize>,
     pub play_release: Option<usize>,
+    /// A secondary click landed on this release tile (its index in the selected group's list).
+    pub release_menu: Option<usize>,
+    /// A secondary click landed on this Popular row (its index in the shown rows).
+    pub popular_menu: Option<usize>,
     /// The next page of the selected group is due.
     pub more: bool,
     /// The Retry of a failed header or group.
@@ -296,6 +300,7 @@ impl ArtistView {
                 if let Some(pos) = result.play {
                     play_visible(player, &open.shown, &visible, pos);
                 }
+                out.popular_menu = result.menu;
                 ui.painter().on(LayerId::Popup);
             }
 
@@ -314,21 +319,8 @@ impl ArtistView {
             let mut cx = if beside { c.x + heading_w + 24.0 } else { c.x };
             for ch in &chip_list {
                 let r = Rect::new(cx, chips_y, ch.w, CHIP_H);
-                page_box(BoxKind::Control, r);
-                let resp = ui.interact(
-                    ui.id(("artist-chip", ch.group as u8)),
-                    r,
-                    Sense::CLICK_FOCUS,
-                );
-                if resp.hovered {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                let p = ui.painter();
-                chip(p, k, r, &ch.label, ch.group == group, resp.hovered);
-                if resp.focus_visible {
-                    p.ring(r, CHIP_H / 2.0, 1.5, k.a, true);
-                }
-                if resp.clicked {
+                let id = ("artist-chip", ch.group as u8);
+                if chip_button(ui, k, id, r, &ch.label, ch.group == group) {
                     chosen = Some(ch.group);
                 }
                 cx += ch.w + CHIP_GAP;
@@ -344,6 +336,9 @@ impl ArtistView {
                 }
                 page_box(BoxKind::Control, Rect::new(x, ty, w, w));
                 let o = grid::card(ui, k, "artist-releases", i, (x, ty, w), spec, covers);
+                if o.menu {
+                    out.release_menu = Some(i);
+                }
                 if o.play {
                     out.play_release = Some(i);
                 } else if o.open {
@@ -409,6 +404,8 @@ pub(crate) struct AlbumOut {
     /// The "More by" tile (its index in [`more_by`]) to open or to play.
     pub open: Option<usize>,
     pub play_release: Option<usize>,
+    /// A secondary click landed on this "More by" tile.
+    pub more_menu: Option<usize>,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
     pub scrolled: Option<(f64, f64, f64)>,
 }
@@ -560,6 +557,9 @@ pub(crate) fn album_page(
         out.filter_focused = !items.is_empty() && pages::filter_bar(ui, filter_r, filter);
         if !items.is_empty() {
             page_box(BoxKind::Control, filter_r);
+            if let Some(note) = pages::filter_note(filter, slot) {
+                pages::draw_filter_note(ui, filter_r, lx + tw, k, &note);
+            }
         }
         let form = Form {
             album_page: true,
@@ -615,6 +615,9 @@ pub(crate) fn album_page(
                 }
                 page_box(BoxKind::Control, Rect::new(x, tiles_y, w, w));
                 let o = grid::card(ui, k, "album-more", i, (x, tiles_y, w), spec, covers);
+                if o.menu {
+                    out.more_menu = Some(i);
+                }
                 if o.play {
                     out.play_release = Some(i);
                 } else if o.open {
@@ -757,6 +760,34 @@ fn count(slot: &Slot<Album>) -> Option<u32> {
     slot.total().or_else(|| {
         (!slot.has_more() && !slot.items().is_empty()).then_some(slot.items().len() as u32)
     })
+}
+
+/// A chip button in `r`: drawn as [`chip`] with the pointer cursor and the focus ring; whether it
+/// was clicked.
+pub(crate) fn chip_button(
+    ui: &mut Ui<'_>,
+    k: &Look,
+    id: impl std::hash::Hash,
+    r: Rect,
+    label: &str,
+    selected: bool,
+) -> bool {
+    page_box(BoxKind::Control, r);
+    let resp = ui.interact(ui.id(id), r, Sense::CLICK_FOCUS);
+    if resp.hovered {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let p = ui.painter();
+    chip(p, k, r, label, selected, resp.hovered);
+    if resp.focus_visible {
+        p.ring(r, CHIP_H / 2.0, 1.5, k.a, true);
+    }
+    resp.clicked
+}
+
+/// A chip's width for `label`: the estimated text and the padding each side.
+pub(crate) fn chip_width(label: &str) -> f32 {
+    estimate_width(label) + 2.0 * CHIP_PAD
 }
 
 /// A chip: the selected one a light pill with dark text, the others glass with a thin line.

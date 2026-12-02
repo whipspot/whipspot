@@ -21,19 +21,20 @@ use crate::grid::{self, Art, CardSpec, Covers, HomeOut, Page, PageOut, Section, 
 use crate::history::{History, Route, Tab, tab_of};
 use crate::layout;
 use crate::library::{
-    Access, LibraryAnswer, LibraryModel, ListKind, PrefillAnswer, ProviderChoice, Slot,
-    library_entry,
+    Access, LibraryAnswer, LibraryModel, ListKind, PrefillAnswer, ProviderChoice, SearchKinds,
+    Slot, library_entry,
 };
 use crate::likes::LikeBook;
+use crate::menus::{self, Card, Do, Offer};
 use crate::pages::{self, FilterCache, Hero, HeroOut, Save};
 use crate::queue::QueuePane;
 use crate::scroll_memory::{self, Restore, Scrolled, Step};
-use crate::search;
+use crate::search::{self, SearchKind};
 use crate::settings::{SettingsOut, SettingsPane, SettingsView};
 use crate::theme::Look;
 use crate::topbar::{Switch, TopBar, TopState};
 use crate::tracks::{Form, TrackTable, note, play_from, play_visible};
-use crate::{Force, Hover};
+use crate::{Force, Hover, MenuDemo};
 
 /// Most uris of a loaded page the like book is asked about per frame (the book itself sends at
 /// most this many per action).
@@ -48,6 +49,11 @@ const REFUSED_W: f32 = 560.0;
 const REFUSED_MARGIN: f32 = 24.0;
 /// The Retry button: the size of the account view's Log in.
 const RETRY_SIZE: (f32, f32) = (104.0, 32.0);
+/// What a search page with chips moves down: the chips' height and the gap under them.
+const SEARCH_SHIFT: f32 = artist::CHIP_H + 16.0;
+/// The album and playlist result grids' band for the chip row: from the cards' usual top to
+/// the chips' bottom and the artist page's gap under chips (24).
+const SEARCH_BAND: f32 = grid::BAND_TOP + artist::CHIP_H + 24.0 - 72.0;
 /// The track pages' header: its height below the content top, and the table's inset.
 const TRACKS_TOP: f32 = 64.0;
 const TABLE_INSET: f32 = 12.0;
@@ -68,6 +74,10 @@ pub struct Browse {
     anchors: Anchors,
     /// The last query `search` was given; the library runs it once a provider is usable.
     pending_query: Option<String>,
+    /// The open right-click menu (D11), one at a time.
+    menu: Option<OpenMenu>,
+    /// The kind of result on show on the Search page (chips, D10); Songs after every submit.
+    search_kind: SearchKind,
     /// A play disc was pressed: this route plays its first track once its first page is in.
     play_when_loaded: Option<Route>,
     pane: TrackTable,
@@ -129,6 +139,8 @@ impl Browse {
             top: TopBar::default(),
             anchors: Anchors::default(),
             pending_query: None,
+            menu: None,
+            search_kind: SearchKind::default(),
             play_when_loaded: None,
             pane: TrackTable::default(),
             artist: ArtistView::default(),
@@ -185,14 +197,7 @@ impl Browse {
     /// provider first when another one shows (D6), then the page is pushed. A link whose
     /// provider cannot explore, or that names neither an artist nor an album, does nothing.
     pub(crate) fn open_ref(&mut self, r: &EntityRef, providers: &[ProviderEntry]) {
-        let Some(route) = link_route(r) else {
-            return;
-        };
-        let scheme = r.uri.split_once(':').map_or("", |(s, _)| s);
-        let Some(entry) = providers
-            .iter()
-            .find(|p| p.info.id == scheme && p.info.caps.library && p.info.caps.explore)
-        else {
+        let Some((entry, route)) = explorer(r, providers) else {
             return;
         };
         // The page already on show: nothing to open.
@@ -226,7 +231,26 @@ impl Browse {
     pub fn search(&mut self, query: &str) {
         self.top.set_text(query);
         self.pending_query = Some(query.to_owned());
+        self.restore = None;
         self.history.push(Route::Search);
+    }
+
+    /// The kinds beyond songs the library provider on show can search.
+    fn search_kinds(&self, state: &PlayerState) -> SearchKinds {
+        state
+            .providers
+            .iter()
+            .find(|p| p.info.caps.library && Some(p.info.id) == self.library.provider())
+            .map_or_else(SearchKinds::default, |p| search::kinds_of(&p.info.caps))
+    }
+
+    /// Starts a search for `query`: every kind the provider can search loads from the start,
+    /// Songs is on show, and a scroll restore of the page it replaces ends (a push onto the
+    /// route already on show does not change the history's generation, so it would run on).
+    fn begin_search(&mut self, query: &str, kinds: SearchKinds) {
+        self.library.start_search(query, kinds);
+        self.search_kind = SearchKind::Songs;
+        self.restore = None;
     }
 
     /// Takes the notices this sheet consumes: library pages and prefills go to the library
@@ -274,10 +298,59 @@ impl Browse {
     pub(crate) fn escape_free(&self) -> bool {
         !self.text_focused()
             && !self.top.menu_open()
+            && self.menu.is_none()
             && !matches!(
                 self.history.current(),
                 Route::Settings | Route::Equalizer | Route::Queue
             )
+    }
+
+    /// Whether a right-click menu of the sheet is open: it holds the idle view off like a focused
+    /// text field does. A menu counts only while the page that opened it is on show: a page change
+    /// outside the sheet's frame (the mouse's Back button, a shortcut) leaves it set until the
+    /// next frame clears it, and it must not hold the idle view or the title toggle off meanwhile.
+    pub(crate) fn context_menu_open(&self) -> bool {
+        let route = self.history.current();
+        self.menu.as_ref().is_some_and(|m| m.route == *route)
+            || (self.queue.menu_open() && *route == Route::Queue)
+    }
+
+    /// What the pages not on show give up when the sheet draws: the account page its login
+    /// state, the queue page its row menu (it closes with its page, as the sheet's own menu does,
+    /// so it neither holds the idle view off nor reappears on return).
+    fn leave_hidden_pages(&mut self) {
+        let route = self.history.current();
+        if *route != Route::Account {
+            self.account.leave();
+        }
+        if *route != Route::Queue {
+            self.queue.close_menu();
+        }
+    }
+
+    /// Opens the menu of the track that plays now (the media control's cover or title was
+    /// right-clicked) at `at`: its like and go-to entries (D11).
+    pub(crate) fn open_current_menu(&mut self, state: &PlayerState, at: (f32, f32)) {
+        let Some(n) = &state.current else {
+            return;
+        };
+        let offer = state
+            .providers
+            .iter()
+            .find(|e| e.info.id == n.provider)
+            .map_or(Offer::default(), |e| Offer {
+                likes: e.info.caps.likes && e.likes_writable,
+                save_albums: false,
+            });
+        self.menu = Some(OpenMenu {
+            at,
+            route: self.history.current().clone(),
+            what: MenuFor::Track {
+                track: n.track.clone(),
+                play: None,
+            },
+            offer,
+        });
     }
 
     /// Whether the top bar's provider menu is open now (as of this frame's top bar).
@@ -318,7 +391,8 @@ impl Browse {
         if self.library.provider().is_some()
             && let Some(query) = self.pending_query.take()
         {
-            self.library.start_search(&query);
+            self.begin_search(&query, self.search_kinds(state));
+            self.library.pump(player);
         }
         ui.painter().on(LayerId::Popup);
 
@@ -356,18 +430,17 @@ impl Browse {
             self.navigate(Route::Settings);
         }
         if let Some(query) = out.submit {
-            self.library.start_search(&query);
+            self.begin_search(&query, self.search_kinds(state));
             self.pending_query = None;
             self.history.push(Route::Search);
+            self.library.pump(player);
         }
 
         let now = ui.time();
         let (arrived, drawn_at) = self.begin_scroll(now);
 
+        self.leave_hidden_pages();
         let route = self.history.current().clone();
-        if route != Route::Account {
-            self.account.leave();
-        }
         let body = Rect::new(rect.x, rect.y + 72.0, rect.w, (rect.h - 72.0).max(0.0));
         let c = grid::content_rect(rect);
         // The page area of the panes that need no library: the content card with its heading slot.
@@ -434,6 +507,7 @@ impl Browse {
             }
             settings_out
         });
+        self.context_menu(ui, state, likes, player);
         self.settle_play(player);
         self.play_release(ui.time(), player);
         self.settle_scroll(ui, rect, arrived, drawn_at);
@@ -526,7 +600,12 @@ impl Browse {
         match route {
             Route::Home => self.home(ui, vp, c, on, covers),
             Route::Playlists => self.playlists(ui, vp, c, on, covers),
-            Route::Albums => self.albums(ui, vp, c, on, covers),
+            Route::Albums => {
+                self.albums(ui, vp, c, on, covers);
+                if force.menu == Some(MenuDemo::Card) && self.menu.is_none() {
+                    self.force_card_menu(c, on);
+                }
+            }
             Route::Artist { uri, name, images } => {
                 let at = (uri.as_str(), name.as_str(), images.as_slice());
                 self.artist_page(ui, sheet, at, force.group, on, covers, likes);
@@ -551,8 +630,21 @@ impl Browse {
                     force.queue_drag,
                 );
                 self.filter_focused = out.filter_focused;
+                if let Some(r) = out.open {
+                    self.open_ref(&r, &on.state.providers);
+                }
             }
-            _ => self.tracks(ui, (sheet, c), route, on, covers, likes),
+            _ => {
+                if route == &Route::Search
+                    && let Some(kind) = force.search_kind
+                {
+                    self.search_kind = kind;
+                }
+                self.tracks(ui, (sheet, c), route, on, covers, likes);
+                if force.menu == Some(MenuDemo::Track) && self.menu.is_none() {
+                    self.force_track_menu(route, on);
+                }
+            }
         }
     }
 
@@ -598,10 +690,12 @@ impl Browse {
     }
 
     fn album_cards(&self, state: &PlayerState) -> Vec<CardSpec> {
+        Self::album_cards_of(self.library.albums.items(), state)
+    }
+
+    fn album_cards_of(items: &[Album], state: &PlayerState) -> Vec<CardSpec> {
         let now = state.current.as_ref().map(|n| &n.track);
-        self.library
-            .albums
-            .items()
+        items
             .iter()
             .map(|a| CardSpec {
                 title: a.name.clone(),
@@ -615,12 +709,11 @@ impl Browse {
     }
 
     fn playlist_cards(&self) -> Vec<CardSpec> {
-        self.library
-            .playlists
-            .items()
-            .iter()
-            .map(|p| self.playlist_card(p))
-            .collect()
+        self.playlist_cards_of(self.library.playlists.items())
+    }
+
+    fn playlist_cards_of(&self, items: &[Playlist]) -> Vec<CardSpec> {
+        items.iter().map(|p| self.playlist_card(p)).collect()
     }
 
     fn liked_card(&self) -> CardSpec {
@@ -684,9 +777,11 @@ impl Browse {
             header,
             open,
             play,
+            menu,
             retry,
             scrolled,
         } = grid::home(ui, vp, c, look, &sections, covers, self.want);
+        let cx = (ui.pointer_pos(), self.offer(on));
         let (pl, al, li) = (
             &self.library.playlists,
             &self.library.albums,
@@ -708,25 +803,37 @@ impl Browse {
             self.library.retry(kind, player);
         }
         for (hit, play) in [(open, false), (play, true)] {
-            let Some((s, i)) = hit else { continue };
-            let route = match (s, i) {
-                (0, 0) => Some(Route::Liked),
-                (0, i) => self
-                    .library
-                    .playlists
-                    .items()
-                    .get(i - 1)
-                    .map(Self::playlist_route),
-                (_, i) => self.album_route(i),
-            };
-            if let Some(route) = route {
+            let Some(hit) = hit else { continue };
+            if let Some((route, _)) = self.home_target(hit) {
                 self.open(route, play);
             }
         }
+        if let Some(target) = menu.and_then(|hit| self.home_target(hit)) {
+            self.open_card_menu(cx, target);
+        }
     }
 
-    fn album_route(&self, i: usize) -> Option<Route> {
-        self.library.albums.items().get(i).map(release_route)
+    /// The route and kind of Home's card `(section, i)`: Liked songs and the playlists, then the
+    /// albums.
+    fn home_target(&self, (s, i): (usize, usize)) -> Option<(Route, Card)> {
+        match (s, i) {
+            (0, 0) => Some((Route::Liked, Card::Route)),
+            (0, i) => self
+                .library
+                .playlists
+                .items()
+                .get(i - 1)
+                .map(Self::playlist_target),
+            (_, i) => self.library.albums.items().get(i).map(Self::album_target),
+        }
+    }
+
+    fn playlist_target(p: &Playlist) -> (Route, Card) {
+        (Self::playlist_route(p), Card::Route)
+    }
+
+    fn album_target(a: &Album) -> (Route, Card) {
+        (release_route(a), Card::Album(a.clone()))
     }
 
     fn playlists(
@@ -740,18 +847,25 @@ impl Browse {
         let (look, player) = (on.look, on.player);
         let cards = self.playlist_cards();
         let slot = &self.library.playlists;
+        let sub = count_of(slot).map(|n| format!("{n} in your library"));
         let page = Page {
             scope: "playlists",
+            serial: 0,
             title: "Playlists",
-            count: count_of(slot),
+            sub: sub.as_deref(),
             cards: &cards,
             status: status_of(slot, "No playlists."),
         };
         let out = grid::collection(ui, vp, c, look, &page, covers, self.want);
         let growing = can_grow(slot);
         self.scrolled = out.scrolled.map(|s| scrolled_of(s, growing));
-        self.page_out(out, ListKind::Playlists, player, |s, i| {
-            s.library.playlists.items().get(i).map(Self::playlist_route)
+        let cx = (ui.pointer_pos(), self.offer(on));
+        self.page_out(out, ListKind::Playlists, player, cx, |s, i| {
+            s.library
+                .playlists
+                .items()
+                .get(i)
+                .map(Self::playlist_target)
         });
     }
 
@@ -771,17 +885,22 @@ impl Browse {
         } = *on;
         let cards = self.album_cards(state);
         let slot = &self.library.albums;
+        let sub = count_of(slot).map(|n| format!("{n} in your library"));
         let page = Page {
             scope: "albums",
+            serial: 0,
             title: "Albums",
-            count: count_of(slot),
+            sub: sub.as_deref(),
             cards: &cards,
             status: status_of(slot, "No saved albums."),
         };
         let out = grid::collection(ui, vp, c, look, &page, covers, self.want);
         let growing = can_grow(slot);
         self.scrolled = out.scrolled.map(|s| scrolled_of(s, growing));
-        self.page_out(out, ListKind::Albums, player, |s, i| s.album_route(i));
+        let cx = (ui.pointer_pos(), self.offer(on));
+        self.page_out(out, ListKind::Albums, player, cx, |s, i| {
+            s.library.albums.items().get(i).map(Self::album_target)
+        });
     }
 
     /// Acts on what a collection page reported: the card pressed, a Retry, the next page.
@@ -790,18 +909,32 @@ impl Browse {
         out: PageOut,
         kind: ListKind,
         player: &PlayerHandle,
-        route_of: impl Fn(&Self, usize) -> Option<Route>,
+        cx: (Option<(f32, f32)>, Offer),
+        target_of: impl Fn(&Self, usize) -> Option<(Route, Card)>,
     ) {
         if let Some(i) = out.play.or(out.open)
-            && let Some(route) = route_of(self, i)
+            && let Some((route, _)) = target_of(self, i)
         {
             self.open(route, out.play.is_some());
+        }
+        if let Some(target) = out.menu.and_then(|i| target_of(self, i)) {
+            self.open_card_menu(cx, target);
         }
         if out.retry {
             self.library.retry(kind, player);
         } else {
             let slot_empty = match kind {
                 ListKind::Playlists => self.library.playlists.items().is_empty(),
+                ListKind::SearchAlbums => self
+                    .library
+                    .search_albums
+                    .as_ref()
+                    .is_none_or(|s| s.items().is_empty()),
+                ListKind::SearchPlaylists => self
+                    .library
+                    .search_playlists
+                    .as_ref()
+                    .is_none_or(|s| s.items().is_empty()),
                 _ => self.library.albums.items().is_empty(),
             };
             if out.near_end || slot_empty {
@@ -833,6 +966,7 @@ impl Browse {
             player,
             hearts,
         } = *on;
+        let menu_offer = self.offer(on);
         let kind = match route {
             Route::Liked => Some(ListKind::Liked),
             Route::Search => Some(ListKind::Search),
@@ -876,10 +1010,27 @@ impl Browse {
             self.filter.clear();
             self.filter_for = Some(route.clone());
         }
+        // A search whose provider also finds albums and playlists has chips (D10): the kind on
+        // show is one of them, and the grids replace the track page.
+        let chips = if route == &Route::Search && self.library.search.is_some() {
+            search::chips(self.search_kinds(state))
+        } else {
+            Vec::new()
+        };
+        if self.search_kind != SearchKind::Songs && chips.contains(&self.search_kind) {
+            self.filter_focused = false;
+            self.search_grid(ui, (sheet, c), &chips, on, covers);
+            return;
+        }
         let current = state.current.as_ref().map(|n| n.track.uri.as_str());
         let album_page = matches!(route, Route::Album { .. });
         let has_hero = matches!(route, Route::Playlist { .. } | Route::Album { .. });
-        let geo = pages::geometry(sheet.w + 2.0 * layout::SHEET_X, c, has_hero);
+        let mut geo = pages::geometry(sheet.w + 2.0 * layout::SHEET_X, c, has_hero);
+        if !chips.is_empty() {
+            geo.filter.y += SEARCH_SHIFT;
+            geo.table.y += SEARCH_SHIFT;
+            geo.table.h = (geo.table.h - SEARCH_SHIFT).max(0.0);
+        }
         let slot = kind.and_then(|k| slot_of(&self.library, k));
         let count = slot.and_then(count_of);
         if hearts.is_some()
@@ -956,6 +1107,18 @@ impl Browse {
             let (title, sub) = page_header(route, count);
             grid::header(ui.painter(), look, c, &title, sub.as_deref());
         }
+        if !chips.is_empty()
+            && let Some(kind) = search::chip_row(
+                ui,
+                look,
+                (c.x, c.y + grid::BAND_TOP),
+                &chips,
+                SearchKind::Songs,
+            )
+        {
+            self.search_kind = kind;
+            ui.request_repaint_at(ui.time());
+        }
 
         let Some(slot) = slot else {
             self.filter_focused = false;
@@ -963,6 +1126,13 @@ impl Browse {
         };
         let shown = !slot.items().is_empty();
         self.filter_focused = shown && pages::filter_bar(ui, geo.filter, &mut self.filter);
+        // A typed filter pages the list to its end, so it matches songs not yet loaded (D8).
+        if shown
+            && kind.is_some_and(ListKind::filter_pages)
+            && let Some(note) = pages::filter_note(&self.filter, slot)
+        {
+            pages::draw_filter_note(ui, geo.filter, geo.table.right(), look, &note);
+        }
         let visible = self
             .visible
             .get(route, &self.filter, slot.serial(), slot.items());
@@ -982,6 +1152,17 @@ impl Browse {
         self.scrolled = self.pane.scrolled().map(|s| scrolled_of(s, can_grow(slot)));
         if let Some(pos) = result.play {
             play_visible(player, slot, visible, pos);
+        }
+        if let Some(what) = result
+            .menu
+            .and_then(|li| row_target(slot.items(), visible, li))
+        {
+            self.menu = Some(OpenMenu {
+                at: ui.pointer_pos().unwrap_or((geo.table.x, geo.table.y)),
+                route: route.clone(),
+                what,
+                offer: menu_offer,
+            });
         }
         let n = slot.items().len();
         if hero.play && n > 0 {
@@ -1010,8 +1191,102 @@ impl Browse {
                 self.library.retry(kind, player);
             } else if result.more {
                 self.library.request(kind, player);
+            } else {
+                self.library.request_for_filter(kind, &self.filter, player);
             }
         }
+    }
+
+    /// The Search page's Albums or Playlists chip: the header, the chips and the cards of what
+    /// the search found of that kind, paging on scroll (D10).
+    fn search_grid(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (sheet, c): (Rect, Rect),
+        chips: &[SearchKind],
+        on: &Show<'_>,
+        covers: &mut Covers<'_>,
+    ) {
+        let Show {
+            look,
+            state,
+            player,
+            ..
+        } = *on;
+        let kind = self.search_kind;
+        ui.painter().on(LayerId::Popup);
+        let (cards, status, serial, count, growing) = match kind {
+            SearchKind::Albums => {
+                let Some(slot) = self.library.search_albums.as_ref() else {
+                    return;
+                };
+                (
+                    Self::album_cards_of(slot.items(), state),
+                    status_of(slot, "No albums."),
+                    slot.serial(),
+                    count_of(slot),
+                    can_grow(slot),
+                )
+            }
+            _ => {
+                let Some(slot) = self.library.search_playlists.as_ref() else {
+                    return;
+                };
+                (
+                    self.playlist_cards_of(slot.items()),
+                    status_of(slot, "No playlists."),
+                    slot.serial(),
+                    count_of(slot),
+                    can_grow(slot),
+                )
+            }
+        };
+        let sub = count.map(|n| format!("{n} {}", if n == 1 { "result" } else { "results" }));
+        let page = Page {
+            scope: if kind == SearchKind::Albums {
+                "search-albums"
+            } else {
+                "search-playlists"
+            },
+            serial,
+            title: "Search",
+            sub: sub.as_deref(),
+            cards: &cards,
+            status,
+        };
+        let (vp, mut chosen) = (grid::viewport(sheet), None);
+        let out = grid::collection_with(
+            ui,
+            vp,
+            c,
+            look,
+            &page,
+            covers,
+            self.want,
+            SEARCH_BAND,
+            &mut |ui, at| chosen = search::chip_row(ui, look, at, chips, kind),
+        );
+        self.scrolled = out.scrolled.map(|s| scrolled_of(s, growing));
+        if let Some(k) = chosen {
+            self.search_kind = k;
+            ui.request_repaint_at(ui.time());
+        }
+        let list = kind.list();
+        let cx = (ui.pointer_pos(), self.offer(on));
+        self.page_out(out, list, player, cx, move |s, i| match list {
+            ListKind::SearchAlbums => s
+                .library
+                .search_albums
+                .as_ref()
+                .and_then(|l| l.items().get(i))
+                .map(Self::album_target),
+            _ => s
+                .library
+                .search_playlists
+                .as_ref()
+                .and_then(|l| l.items().get(i))
+                .map(Self::playlist_target),
+        });
     }
 
     /// The artist page of `open` (its uri, the name and portraits the link knew).
@@ -1054,8 +1329,29 @@ impl Browse {
             .and_then(|i| releases.get(i))
             .map(|a| a.uri.clone());
         let first = first_release(open).map(|a| a.uri.clone());
+        let at = ui.pointer_pos().unwrap_or((0.0, 0.0));
+        let menu_offer = self.offer(on);
+        let menu = if let Some(a) = out.release_menu.and_then(|i| releases.get(i)) {
+            Some(MenuFor::Card {
+                route: release_route(a),
+                card: Card::Album(a.clone()),
+            })
+        } else {
+            let shown = open.shown.items();
+            let visible: Vec<usize> = (0..shown.len()).collect();
+            out.popular_menu
+                .and_then(|li| row_target(shown, &visible, li))
+        };
         let popular = open.popular.clone();
         let head_failed = open.head().failed();
+        if let Some(what) = menu {
+            self.menu = Some(OpenMenu {
+                at,
+                route: self.history.current().clone(),
+                what,
+                offer: menu_offer,
+            });
+        }
         if out.crumb {
             self.history.back();
         }
@@ -1122,6 +1418,7 @@ impl Browse {
             hearts,
             ..
         } = *on;
+        let menu_offer = self.offer(on);
         self.library.open_explored_album(uri, name, images, *year);
         ui.painter().on(LayerId::Popup);
         let save_albums = state
@@ -1190,6 +1487,19 @@ impl Browse {
         if let Some(pos) = out.pane.play {
             play_visible(player, slot, visible, pos);
         }
+        let at = ui.pointer_pos().unwrap_or((0.0, 0.0));
+        if let Some(what) = out
+            .pane
+            .menu
+            .and_then(|li| row_target(slot.items(), visible, li))
+        {
+            self.menu = Some(OpenMenu {
+                at,
+                route: route.clone(),
+                what,
+                offer: menu_offer,
+            });
+        }
         let n = slot.items().len();
         if out.hero.play && n > 0 {
             play_from(player, slot, 0);
@@ -1202,6 +1512,17 @@ impl Browse {
             });
         }
         let more = artist::more_by(open);
+        if let Some(a) = out.more_menu.and_then(|i| more.get(i)) {
+            self.menu = Some(OpenMenu {
+                at,
+                route: route.clone(),
+                what: MenuFor::Card {
+                    route: release_route(a),
+                    card: Card::Album((*a).clone()),
+                },
+                offer: menu_offer,
+            });
+        }
         let opened = out.open.and_then(|i| more.get(i)).map(|a| release_route(a));
         let played = out
             .play_release
@@ -1230,6 +1551,9 @@ impl Browse {
             self.library.retry(ListKind::OpenAlbum, player);
         } else if want_more {
             self.library.request(ListKind::OpenAlbum, player);
+        } else {
+            self.library
+                .request_for_filter(ListKind::OpenAlbum, &self.filter, player);
         }
     }
 
@@ -1257,6 +1581,167 @@ impl Browse {
             .clicked
         {
             self.library.retry(ListKind::OpenPlaylist, player);
+        }
+    }
+
+    /// The demo's held-open card menu: the second album card's, at its middle.
+    fn force_card_menu(&mut self, c: Rect, on: &Show<'_>) {
+        let w = grid::card_width(c.w, grid::columns(c.w));
+        let at = (
+            c.x + (w + grid::GAP) + w / 2.0,
+            c.y + grid::CARDS_TOP + w / 2.0,
+        );
+        if let Some(target) = self.library.albums.items().get(1).map(Self::album_target) {
+            self.open_card_menu((Some(at), self.offer(on)), target);
+        }
+    }
+
+    /// The demo's held-open row menu: the third row of the Liked list, at its title.
+    fn force_track_menu(&mut self, route: &Route, on: &Show<'_>) {
+        let Some(slot) = slot_of(&self.library, ListKind::Liked).filter(|_| route == &Route::Liked)
+        else {
+            return;
+        };
+        let visible = self
+            .visible
+            .get(route, &self.filter, slot.serial(), slot.items());
+        let Some(&li) = visible.get(2) else {
+            return;
+        };
+        let Some((_, rect)) = self.pane.rows().iter().find(|(i, _)| *i == 2) else {
+            return;
+        };
+        if let Some(what) = row_target(slot.items(), visible, li) {
+            self.menu = Some(OpenMenu {
+                at: (rect.x + 140.0, rect.y + 30.0),
+                route: route.clone(),
+                what,
+                offer: self.offer(on),
+            });
+        }
+    }
+
+    /// What the library provider on show lets a menu offer.
+    fn offer(&self, on: &Show<'_>) -> Offer {
+        let writable = on.hearts == Some(true);
+        let save = on
+            .state
+            .providers
+            .iter()
+            .find(|p| p.info.caps.library && Some(p.info.id) == self.library.provider())
+            .is_some_and(|p| p.info.caps.save_albums);
+        Offer {
+            likes: writable,
+            save_albums: writable && save,
+        }
+    }
+
+    /// Opens a card's menu at the pointer: `target` is the route the card opens and what the
+    /// card is.
+    fn open_card_menu(
+        &mut self,
+        (at, offer): (Option<(f32, f32)>, Offer),
+        (route, card): (Route, Card),
+    ) {
+        self.menu = Some(OpenMenu {
+            at: at.unwrap_or((0.0, 0.0)),
+            route: self.history.current().clone(),
+            what: MenuFor::Card { route, card },
+            offer,
+        });
+    }
+
+    /// The open right-click menu (D11): its rows come from [`menus`], drawn by luneui's menu at
+    /// the pointer where it opened; a pick does its one thing and closes it, as does Escape, a
+    /// press outside, or a change of page.
+    fn context_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        state: &PlayerState,
+        likes: &mut LikeBook,
+        player: &PlayerHandle,
+    ) {
+        let Some(m) = &self.menu else {
+            return;
+        };
+        if *self.history.current() != m.route {
+            self.menu = None;
+            return;
+        }
+        let providers = &state.providers;
+        let can_open = |r: &EntityRef| can_open_ref(r, providers);
+        let (groups, card) = match &m.what {
+            MenuFor::Track { track, play } => {
+                let liked = likes.state(&track.uri);
+                let groups = if play.is_some() {
+                    menus::track_menu(track, liked, m.offer, &can_open)
+                } else {
+                    menus::current_menu(track, liked, m.offer, &can_open)
+                };
+                (groups, false)
+            }
+            MenuFor::Card { card, .. } => {
+                let saved = match card {
+                    Card::Album(a) if m.offer.save_albums && !a.uri.is_empty() => {
+                        likes.want([a.uri.as_str()], player);
+                        likes.state(&a.uri)
+                    }
+                    _ => None,
+                };
+                (menus::card_menu(card, saved, m.offer, &can_open), true)
+            }
+        };
+        if groups.is_empty() {
+            self.menu = None;
+            return;
+        }
+        let items = menus::flat(&groups);
+        let texts: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
+        let (rows, at_item) = menus::rows(&groups, &texts);
+        let r = ui.menu("context-menu", &rows, m.at);
+        let picked = r
+            .picked
+            .and_then(|i| at_item.get(i).copied().flatten())
+            .map(|n| menus::resolve(&items[n].entry, card));
+        if picked.is_some() || r.picked.is_some() || r.dismissed {
+            let Some(menu) = self.menu.take() else {
+                return;
+            };
+            if let Some(what) = picked {
+                self.carry_out(what, menu.what, likes, state, player);
+            }
+        }
+    }
+
+    /// Does what a picked menu entry asks.
+    fn carry_out(
+        &mut self,
+        what: Do,
+        target: MenuFor,
+        likes: &mut LikeBook,
+        state: &PlayerState,
+        player: &PlayerHandle,
+    ) {
+        if let Some(action) = what.action() {
+            player.dispatch(action);
+            return;
+        }
+        match (what, target) {
+            (
+                Do::PlayRow,
+                MenuFor::Track {
+                    play: Some((context, index)),
+                    ..
+                },
+            ) => player.dispatch(PlayerAction::PlayItem { context, index }),
+            (Do::Like(uri), _) => likes.click(&uri, true, player),
+            (Do::Save(uri), _) => {
+                likes.click(&uri, true, player);
+                self.album_saved = true;
+            }
+            (Do::Go(r), _) => self.open_ref(&r, &state.providers),
+            (Do::Route { play }, MenuFor::Card { route, .. }) => self.open(route, play),
+            _ => {}
         }
     }
 
@@ -1364,6 +1849,63 @@ fn page_header(route: &Route, count: Option<u32>) -> (String, Option<String>) {
         Route::Album { name, artist, .. } => (name.clone(), Some(artist.clone())),
         _ => (String::new(), None),
     }
+}
+
+/// The open right-click menu: where it opened, the page it belongs to and what it is for.
+#[derive(Debug)]
+struct OpenMenu {
+    at: (f32, f32),
+    /// The route on show when it opened; a menu closes with its page.
+    route: Route,
+    what: MenuFor,
+    offer: Offer,
+}
+
+/// What a right-click menu is for.
+#[derive(Debug)]
+enum MenuFor {
+    /// A track: a row of a list (`play` is the list as it was played and the row's position in
+    /// it, the same context a press on the row plays) or the media control's track (`None`).
+    Track {
+        track: Track,
+        play: Option<(Vec<Track>, usize)>,
+    },
+    /// A card: the route it opens and what it is.
+    Card { route: Route, card: Card },
+}
+
+/// The menu target of the row at list index `li` of `items`, shown through `visible`: its play
+/// context is the visible rows, as a press on the row plays them.
+fn row_target(items: &[Track], visible: &[usize], li: usize) -> Option<MenuFor> {
+    let track = items.get(li)?.clone();
+    let index = visible.iter().position(|&i| i == li)?;
+    let context = visible
+        .iter()
+        .filter_map(|&i| items.get(i).cloned())
+        .collect();
+    Some(MenuFor::Track {
+        track,
+        play: Some((context, index)),
+    })
+}
+
+/// The provider that opens the artist or album page `r` names, and the route: one that explores
+/// and has a library, named by the link's scheme.
+fn explorer<'a>(
+    r: &EntityRef,
+    providers: &'a [ProviderEntry],
+) -> Option<(&'a ProviderEntry, Route)> {
+    let route = link_route(r)?;
+    let scheme = r.uri.split_once(':').map_or("", |(s, _)| s);
+    providers
+        .iter()
+        .find(|p| p.info.id == scheme && p.info.caps.library && p.info.caps.explore)
+        .map(|p| (p, route))
+}
+
+/// Whether a click on link `r` would open a page (what a menu's go-to entries need).
+pub(crate) fn can_open_ref(r: &EntityRef, providers: &[ProviderEntry]) -> bool {
+    explorer(r, providers).is_some()
 }
 
 /// The route a clicked link opens: an artist page or an explored album, addressed by the link's
@@ -1504,13 +2046,68 @@ fn slot_of(library: &LibraryModel, kind: ListKind) -> Option<&Slot<Track>> {
         ListKind::OpenPlaylist => library.open_playlist.as_ref().map(|o| &o.tracks),
         ListKind::OpenAlbum => library.open_album.as_ref().map(|o| &o.tracks),
         ListKind::Search => library.search.as_ref().map(|o| &o.tracks),
-        ListKind::Playlists | ListKind::Albums | ListKind::Releases(_) => None,
+        ListKind::Playlists
+        | ListKind::Albums
+        | ListKind::SearchAlbums
+        | ListKind::SearchPlaylists
+        | ListKind::Releases(_) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_left_open_by_a_page_change_does_not_count_as_open() {
+        let mut sheet = Browse::new(Tab::Home);
+        sheet.navigate(Route::Queue);
+        sheet.queue.force_menu();
+        assert!(sheet.context_menu_open());
+        // The mouse's Back button or a shortcut changes the page before the sheet draws.
+        sheet.navigate(Route::Albums);
+        assert!(!sheet.context_menu_open(), "the queue's menu off its page");
+        // The sheet's own menu: open on one page, the page changes.
+        sheet.queue.close_menu();
+        sheet.menu = Some(OpenMenu {
+            at: (1.0, 2.0),
+            route: Route::Albums,
+            what: MenuFor::Track {
+                track: Track {
+                    uri: "p:track:1".into(),
+                    name: "t".into(),
+                    artist: "a".into(),
+                    album: "b".into(),
+                    duration_ms: 1000,
+                    images: vec![],
+                    year: None,
+                    album_ref: None,
+                    artists: vec![],
+                },
+                play: None,
+            },
+            offer: Offer::default(),
+        });
+        assert!(sheet.context_menu_open());
+        assert!(sheet.back());
+        assert!(!sheet.context_menu_open(), "the sheet's menu off its page");
+    }
+
+    #[test]
+    fn a_sheet_frame_off_the_queue_page_closes_the_queue_menu() {
+        let mut sheet = Browse::new(Tab::Home);
+        sheet.navigate(Route::Queue);
+        sheet.queue.force_menu();
+        sheet.navigate(Route::Albums);
+        assert!(sheet.queue.menu_open());
+        sheet.leave_hidden_pages();
+        assert!(
+            !sheet.queue.menu_open(),
+            "closed, so it does not reappear on return"
+        );
+        sheet.navigate(Route::Queue);
+        assert!(!sheet.context_menu_open());
+    }
 
     #[test]
     fn escape_is_the_tours_only_on_pages_without_menus_dropdowns_or_drags() {
@@ -1590,6 +2187,53 @@ mod tests {
     }
 
     #[test]
+    fn a_submit_resets_the_chip_and_leaves_the_new_results_at_the_top() {
+        let arrive_at_a_scrolled_search = |h: &mut lune_ui::testing::UiHarness| {
+            let mut sheet = Browse::new(Tab::Home);
+            sheet.navigate(Route::Search);
+            memory_frame(h, &mut sheet, 0, Some((600.0, false)));
+            sheet.navigate(Route::Liked);
+            memory_frame(h, &mut sheet, 16, Some((0.0, false)));
+            assert!(sheet.back());
+            // The back arrival asks for 600 (a restore within RESTORE_FOR).
+            assert_eq!(
+                memory_frame(h, &mut sheet, 100, Some((0.0, true))),
+                Some(600.0)
+            );
+            sheet.search_kind = SearchKind::Albums;
+            sheet
+        };
+        let kinds = SearchKinds {
+            albums: true,
+            playlists: true,
+        };
+        // A submit from the top bar: same route, so the history does not bump its generation.
+        let mut h = lune_ui::testing::UiHarness::new((800.0, 600.0));
+        let mut sheet = arrive_at_a_scrolled_search(&mut h);
+        sheet.begin_search("moon", kinds);
+        sheet.history.push(Route::Search);
+        assert_eq!(
+            sheet.search_kind,
+            SearchKind::Songs,
+            "a new search shows Songs"
+        );
+        assert_eq!(
+            memory_frame(&mut h, &mut sheet, 116, Some((0.0, true))),
+            None
+        );
+        assert!(sheet.restore.is_none());
+        // A search the app was told to run (`Browse::search`) too.
+        let mut h = lune_ui::testing::UiHarness::new((800.0, 600.0));
+        let mut sheet = arrive_at_a_scrolled_search(&mut h);
+        sheet.search("moon");
+        assert_eq!(
+            memory_frame(&mut h, &mut sheet, 116, Some((0.0, true))),
+            None
+        );
+        assert!(sheet.restore.is_none());
+    }
+
+    #[test]
     fn a_push_or_the_user_or_the_clock_ends_a_restore() {
         let new = || {
             let mut sheet = Browse::new(Tab::Home);
@@ -1662,6 +2306,8 @@ mod tests {
                     likes: true,
                     explore,
                     save_albums: false,
+                    search_albums: false,
+                    search_playlists: false,
                 },
                 auth_steps: Vec::new(),
             },
@@ -1702,6 +2348,50 @@ mod tests {
             sheet.forward(),
             "the artist page on show is not pushed again"
         );
+    }
+
+    #[test]
+    fn a_menu_plays_the_row_in_the_context_a_press_on_it_plays() {
+        let t = |n: u32| Track {
+            uri: format!("p:track:{n}"),
+            name: format!("t{n}"),
+            artist: "a".into(),
+            album: "b".into(),
+            duration_ms: 1000,
+            images: vec![],
+            year: None,
+            album_ref: None,
+            artists: vec![],
+        };
+        let items: Vec<Track> = (0..5).map(t).collect();
+        // The rows on show are 1, 3 and 4 (a filter): the menu of list index 3 plays position 1
+        // of those three, exactly as `play_visible` does for a press on that row.
+        let Some(MenuFor::Track {
+            track,
+            play: Some((context, index)),
+        }) = row_target(&items, &[1, 3, 4], 3)
+        else {
+            panic!("a track menu with a play context");
+        };
+        assert_eq!(track.uri, "p:track:3");
+        assert_eq!(
+            context.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(),
+            ["p:track:1", "p:track:3", "p:track:4"]
+        );
+        assert_eq!(index, 1);
+        // A row the filter hides, or one that is not there, has no menu.
+        assert!(row_target(&items, &[1, 3, 4], 2).is_none());
+        assert!(row_target(&items, &[1, 3, 4], 9).is_none());
+    }
+
+    #[test]
+    fn go_to_entries_need_a_provider_that_explores_the_links_scheme() {
+        let providers = [entry("one", true), entry("plain", false)];
+        assert!(can_open_ref(&link("one:artist:1", "x"), &providers));
+        assert!(can_open_ref(&link("one:album:1", "x"), &providers));
+        assert!(!can_open_ref(&link("plain:artist:1", "x"), &providers));
+        assert!(!can_open_ref(&link("gone:artist:1", "x"), &providers));
+        assert!(!can_open_ref(&link("one:track:1", "x"), &providers));
     }
 
     #[test]

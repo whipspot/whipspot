@@ -453,6 +453,14 @@ impl TrayControl {
         Ok(())
     }
 
+    /// Hides the popover window now, with no exit animation (the app is quitting).
+    pub(super) fn hide_now(&mut self) {
+        self.view.open = false;
+        if let Some(p) = &self.popover {
+            p.window().set_visible(false);
+        }
+    }
+
     /// Asks the menu to close: its exit plays, then the window hides.
     pub(super) fn close(&mut self) {
         self.view.open = false;

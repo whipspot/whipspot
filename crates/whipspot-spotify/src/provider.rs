@@ -3,12 +3,13 @@
 //! the trait impls (in `auth_flow.rs`, `playback.rs`, `library.rs`) only delegate and map errors to
 //! fixed whitelisted texts.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use crate::{
-    auth_manager::{AuthManager, SlotBackend},
+    auth_manager::{AuthManager, LoginState, SlotBackend},
     connect::{
         ConnectHost, ConnectOptions, HostCfg,
         backend::{ConnectBackend, LibrespotConnect},
@@ -88,7 +89,13 @@ pub struct SpotifyProvider {
     pub(super) quality: Quality,
     /// The Connect speaker, when built [`SpotifyProvider::with_connect`].
     pub(super) connect: Option<Arc<ConnectHost>>,
+    /// Wakes the playback warm-up when a Playback login is stored, when built
+    /// [`SpotifyProvider::with_playback_warmup`].
+    pub(super) warm: Option<Arc<Notify>>,
 }
+
+/// How long after the start (or a login) the playback session is opened ahead of the first play.
+const WARMUP_DELAY: Duration = Duration::from_secs(2);
 
 impl SpotifyProvider {
     /// The real thing on the core output. Touches neither the network nor the credential store.
@@ -136,6 +143,7 @@ impl SpotifyProvider {
             output,
             quality,
             connect: None,
+            warm: None,
         }
     }
 
@@ -161,6 +169,28 @@ impl SpotifyProvider {
     /// inside a tokio runtime.
     pub fn with_library_watch(self) -> Self {
         self.watch.spawn_timer(TIMER_PERIOD);
+        self
+    }
+
+    /// Open the playback session in the background about 2 s after the start while a Playback
+    /// login is stored, and again after each new login (D12), so the first Play finds it ready.
+    /// Loads nothing, writes nothing to the engine and takes no engine owner. Call after
+    /// [`SpotifyProvider::with_quality`] (it rebuilds the host). Spawns its task: call inside a
+    /// tokio runtime.
+    pub fn with_playback_warmup(self) -> Self {
+        self.with_playback_warmup_after(WARMUP_DELAY)
+    }
+
+    /// [`SpotifyProvider::with_playback_warmup`] with a given delay (tests).
+    pub(crate) fn with_playback_warmup_after(mut self, delay: Duration) -> Self {
+        let rearm = Arc::new(Notify::new());
+        tokio::spawn(warmup(
+            self.auth.clone(),
+            Arc::downgrade(&self.host),
+            rearm.clone(),
+            delay,
+        ));
+        self.warm = Some(rearm);
         self
     }
 
@@ -233,6 +263,30 @@ impl SpotifyProvider {
     }
 }
 
+/// The warm-up task: when a Playback login is stored (at the start, or after a login that
+/// `rearm` announces), wait `delay`, then open the session once. It ends when the provider's host
+/// is gone.
+async fn warmup(auth: AuthManager, host: Weak<PlayerHost>, rearm: Arc<Notify>, delay: Duration) {
+    // The credential store may block on a system prompt: off the async workers.
+    let stored = |auth: AuthManager| async move {
+        tokio::task::spawn_blocking(move || auth.status().playback == LoginState::LoggedIn)
+            .await
+            .unwrap_or(false)
+    };
+    let mut armed = stored(auth).await;
+    loop {
+        if !armed {
+            rearm.notified().await;
+        }
+        armed = false;
+        tokio::time::sleep(delay).await;
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        host.warm_up().await;
+    }
+}
+
 /// The host over the engine's source on `output`, whose player starts at `quality`. The same host
 /// as `PlayerHost::new` builds, with the quality handed to the session backend.
 fn host_for(
@@ -299,6 +353,8 @@ impl Provider for SpotifyProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
+                search_albums: true,
+                search_playlists: true,
             },
             auth_steps,
         }
@@ -479,7 +535,7 @@ mod tests {
         let json = serde_json::to_string(&rig().p.info()).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"spotify","name":"Spotify","glyph":"stream","caps":{"library":true,"pcmTap":true,"eq":true,"search":true,"likes":true,"explore":true,"saveAlbums":true},"authSteps":[{"id":"playback","label":"Playback","inputs":[],"hint":{"text":"Playing music needs a Spotify Premium login."}},{"id":"web","label":"Library","inputs":[{"name":"clientId","label":"Client ID","pattern":"^[0-9a-fA-F]{32}$","format":"32 hex characters","maxLen":32}],"hint":{"text":"Browsing your playlists needs your own Spotify app. Create one in the Spotify developer dashboard (the app owner needs Premium) and add this redirect URI:","copy":"http://127.0.0.1:8899/callback"}}]}"#
+            r#"{"id":"spotify","name":"Spotify","glyph":"stream","caps":{"library":true,"pcmTap":true,"eq":true,"search":true,"likes":true,"explore":true,"saveAlbums":true,"searchAlbums":true,"searchPlaylists":true},"authSteps":[{"id":"playback","label":"Playback","inputs":[],"hint":{"text":"Playing music needs a Spotify Premium login."}},{"id":"web","label":"Library","inputs":[{"name":"clientId","label":"Client ID","pattern":"^[0-9a-fA-F]{32}$","format":"32 hex characters","maxLen":32}],"hint":{"text":"Browsing your playlists needs your own Spotify app. Create one in the Spotify developer dashboard (the app owner needs Premium) and add this redirect URI:","copy":"http://127.0.0.1:8899/callback"}}]}"#
         );
         assert!(rig().p.library().is_some());
         assert_eq!(rig().p.image_hosts(), ["scdn.co", "spotifycdn.com"]);
@@ -659,6 +715,115 @@ mod tests {
     // S3 (M10 security review, round 3): a Playback login whose credential-store write fails
     // deletes the stored login, and it ends the session the player used: nothing keeps playing
     // on the previous account, the next load fails without connecting.
+
+    // D12: the playback session opens ahead of the first play.
+    const WARM: Duration = Duration::from_millis(10);
+    const TRACK_URI: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+
+    /// Waits (at most 2 s) until `done` holds.
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the condition did not come true");
+    }
+
+    fn stored(r: &Rig) {
+        r.store
+            .set(accounts::PLAYBACK_REFRESH, &Secret::new("r"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_up_connects_once_loads_nothing_and_the_next_play_finds_the_session() {
+        let r = rig();
+        stored(&r);
+        let backend = Arc::new(crate::player_host::fake::FakeBackend::default());
+        let p =
+            r.p.with_player_backend(backend.clone())
+                .with_playback_warmup_after(WARM);
+        until(|| backend.connects().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.connects(), ["access-from-refresh"]);
+        assert!(backend.calls().is_empty(), "nothing loaded or played");
+        p.playback().load(TRACK_URI, true, 0).await.unwrap();
+        assert_eq!(
+            backend.connects().len(),
+            1,
+            "the play did not connect again"
+        );
+        assert_eq!(backend.calls(), [format!("load {TRACK_URI} true 0")]);
+    }
+
+    #[tokio::test]
+    async fn warm_up_waits_for_a_login_and_runs_once_per_login() {
+        let r = rig();
+        let backend = Arc::new(crate::player_host::fake::FakeBackend::default());
+        let p =
+            r.p.with_player_backend(backend.clone())
+                .with_playback_warmup_after(WARM);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(backend.connects().is_empty(), "no stored login, no connect");
+        // A login stores one: the session opens once.
+        p.auth().login(STEP_PLAYBACK, &input(&[])).await.unwrap();
+        until(|| backend.connects().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.connects(), ["access-from-login"]);
+        // A logout ends the session; the next login warms the new one (and only that).
+        p.auth().logout(STEP_PLAYBACK).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.connects().len(), 1, "a logout does not connect");
+        p.auth().login(STEP_PLAYBACK, &input(&[])).await.unwrap();
+        until(|| backend.connects().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.connects().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_warm_up_is_quiet_and_the_play_connects_as_before() {
+        let r = rig();
+        stored(&r);
+        let backend = Arc::new(crate::player_host::fake::FakeBackend::default());
+        // The warm-up's connect and its one retry both fail.
+        backend.results.lock().unwrap().extend([
+            Err(crate::player_host::ConnectError::Failed),
+            Err(crate::player_host::ConnectError::Failed),
+        ]);
+        let mut events = r.p.events.subscribe();
+        let p =
+            r.p.with_player_backend(backend.clone())
+                .with_playback_warmup_after(WARM);
+        until(|| backend.connects().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(backend.connects().len(), 2, "the warm-up is not retried");
+        assert!(events.try_recv().is_err(), "a failed warm-up shows nothing");
+        p.playback().load(TRACK_URI, true, 0).await.unwrap();
+        assert_eq!(backend.connects().len(), 3, "the play connects");
+        assert_eq!(backend.calls(), [format!("load {TRACK_URI} true 0")]);
+    }
+
+    // A play that comes while the warm-up is before, in or after its connect connects once
+    // between them: they share the host's connect lock.
+    #[tokio::test]
+    async fn a_play_racing_the_warm_up_connects_once() {
+        for play_after_ms in [0u64, 5, 10, 15, 20, 30] {
+            let r = rig();
+            stored(&r);
+            let backend = Arc::new(crate::player_host::fake::FakeBackend::default());
+            let p =
+                r.p.with_player_backend(backend.clone())
+                    .with_playback_warmup_after(WARM);
+            tokio::time::sleep(Duration::from_millis(play_after_ms)).await;
+            p.playback().load(TRACK_URI, true, 0).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(backend.connects().len(), 1, "play after {play_after_ms} ms");
+            assert_eq!(backend.calls(), [format!("load {TRACK_URI} true 0")]);
+        }
+    }
+
     #[tokio::test]
     async fn a_playback_login_whose_store_write_fails_ends_the_session() {
         const TRACK: &str = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";

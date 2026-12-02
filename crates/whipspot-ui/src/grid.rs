@@ -35,7 +35,7 @@ pub const MAX_COLS: usize = 8;
 pub const TEXT_H: f32 = 70.0;
 /// The page title's size and the cards' distance below the header.
 const TITLE_SIZE: f32 = 34.0;
-const CARDS_TOP: f32 = 72.0;
+pub const CARDS_TOP: f32 = 72.0;
 /// Home's section header size and the cards' distance below it.
 const SECTION_SIZE: f32 = 22.0;
 const SECTION_CARDS_TOP: f32 = 40.0;
@@ -44,6 +44,9 @@ const SECTION_CARDS_TOP: f32 = 40.0;
 const SECTION_GAP: f32 = 12.0;
 /// Most rows one Home section shows, however tall the window.
 const MAX_HOME_ROWS: usize = 4;
+/// The top of a page's band of chips below the content top: where the track page's filter bar
+/// sits under its header.
+pub const BAND_TOP: f32 = 58.0;
 /// The page keeps this much under the last row inside the scroll area.
 const BOTTOM_PAD: f32 = 36.0;
 /// Paging: the next page is asked for when the view is within this many px of the end.
@@ -123,6 +126,8 @@ pub struct CardSpec {
 pub struct CardOut {
     pub open: bool,
     pub play: bool,
+    /// A secondary click landed on the card.
+    pub menu: bool,
 }
 
 /// What a page reported: the card to open or to play, and that the next page is due.
@@ -131,6 +136,8 @@ pub struct PageOut {
     pub open: Option<usize>,
     pub play: Option<usize>,
     pub near_end: bool,
+    /// A secondary click landed on this card.
+    pub menu: Option<usize>,
     /// The Retry button of a failed list was pressed.
     pub retry: bool,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
@@ -238,10 +245,12 @@ pub fn card(
     ui.painter().on(LayerId::Popup);
     let resp = ui.interact(ui.id(("card", scope, i)), tile, Sense::CLICK_FOCUS);
     let hover = resp.hovered || ui.pointer_in(tile);
+    out.menu = resp.secondary_clicked;
     if hover {
         let disc_r = Rect::new(pc.0 - 23.0, pc.1 - 23.0, 46.0, 46.0);
         let play = ui.interact(ui.id(("card-play", scope, i)), disc_r, Sense::CLICK);
         out.play = play.clicked;
+        out.menu |= play.secondary_clicked;
         out.open = resp.clicked && !play.clicked;
         ui.set_cursor(CursorIcon::Pointer);
     } else {
@@ -378,9 +387,11 @@ fn shows(view: Rect, y: f32, h: f32) -> bool {
 pub struct Page<'a> {
     /// Names the page's widgets.
     pub scope: &'static str,
+    /// Names the list shown (a new one starts at the top); 0 for the library's own lists.
+    pub serial: u64,
     pub title: &'a str,
-    /// The "N in your library" count, when known.
-    pub count: Option<u32>,
+    /// The muted text beside the title ("N in your library"), when known.
+    pub sub: Option<&'a str>,
     pub cards: &'a [CardSpec],
     pub status: Status,
 }
@@ -396,10 +407,29 @@ pub fn collection(
     covers: &mut Covers<'_>,
     want: Option<f64>,
 ) -> PageOut {
+    collection_with(ui, vp, c, k, page, covers, want, 0.0, &mut |_, _| {})
+}
+
+/// [`collection`] with a band of `extra` px between the header and the cards, which `band` draws
+/// (inside the scroll area, so it scrolls with the header): it gets the band's top-left, at
+/// [`BAND_TOP`] below the content top.
+#[allow(clippy::too_many_arguments)]
+pub fn collection_with(
+    ui: &mut Ui<'_>,
+    vp: Rect,
+    c: Rect,
+    k: &Look,
+    page: &Page<'_>,
+    covers: &mut Covers<'_>,
+    want: Option<f64>,
+    extra: f32,
+    band: &mut dyn FnMut(&mut Ui<'_>, (f32, f32)),
+) -> PageOut {
     let Page {
         scope,
+        serial,
         title,
-        count,
+        sub,
         cards,
         status,
     } = *page;
@@ -408,13 +438,13 @@ pub fn collection(
     let pitch = w + TEXT_H;
     let opts = ScrollOptions {
         bars: (Bars::Hidden, Bars::Auto),
-        identity: Some(0),
+        identity: Some(serial),
         ..ScrollOptions::default()
     };
     let mut out = PageOut::default();
     let rows = cards.len().div_ceil(cols);
     let tail_h = if status == Status::Failed { 70.0 } else { 0.0 };
-    let content_h = c.y - vp.y + CARDS_TOP + rows as f32 * pitch + tail_h + BOTTOM_PAD;
+    let content_h = c.y - vp.y + CARDS_TOP + extra + rows as f32 * pitch + tail_h + BOTTOM_PAD;
     // Back or forward asked for the offset the page was left at (MD202).
     if let Some(y) = want {
         scroll_memory::reveal_area(
@@ -428,9 +458,9 @@ pub fn collection(
     let area = ui.scroll_area((scope, "page"), vp, &opts, |ui, view| {
         let seen = Rect::new(vp.x, vp.y + view.offset.1 as f32, vp.w, vp.h);
         ui.painter().on(LayerId::Popup);
-        let sub = count.map(|n| format!("{n} in your library"));
-        header(ui.painter(), k, c, title, sub.as_deref());
-        let y0 = c.y + CARDS_TOP;
+        header(ui.painter(), k, c, title, sub);
+        band(ui, (c.x, c.y + BAND_TOP));
+        let y0 = c.y + CARDS_TOP + extra;
         for (i, spec) in cards.iter().enumerate() {
             let (col, row) = (i % cols, i / cols);
             let x = c.x + col as f32 * (w + GAP);
@@ -443,6 +473,9 @@ pub fn collection(
                 out.play = Some(i);
             } else if o.open {
                 out.open = Some(i);
+            }
+            if o.menu {
+                out.menu = Some(i);
             }
         }
         let tail = y0 + rows as f32 * pitch;
@@ -500,6 +533,8 @@ pub struct HomeOut {
     pub header: Option<Tab>,
     pub open: Option<(usize, usize)>,
     pub play: Option<(usize, usize)>,
+    /// A secondary click landed on this card.
+    pub menu: Option<(usize, usize)>,
     pub retry: Option<usize>,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
     pub scrolled: Option<(f64, f64, f64)>,
@@ -661,6 +696,9 @@ pub fn home(
                     out.play = Some((s, i));
                 } else if o.open {
                     out.open = Some((s, i));
+                }
+                if o.menu {
+                    out.menu = Some((s, i));
                 }
             }
             if section.cards.is_empty() {

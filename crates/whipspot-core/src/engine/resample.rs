@@ -212,4 +212,28 @@ mod tests {
         assert_eq!(rs.in_total, 0);
         assert_eq!(rs.skip, rs.r.output_delay());
     }
+
+    /// The first-play diagnosis (step 11): how long building the resampler takes (it is built on
+    /// the source thread at a rate change). Prints, never asserts. Run with
+    /// `cargo test --release -p whipspot-core -- --ignored --nocapture timing_resampler_build`.
+    #[test]
+    #[ignore = "timing probe: prints numbers, run by hand"]
+    fn timing_resampler_build() {
+        use std::time::Instant;
+        for (src, dev) in [(44_100, 48_000), (96_000, 48_000)] {
+            let mut ms = Vec::new();
+            for _ in 0..7 {
+                let t = Instant::now();
+                let r = Resample::new(src, dev).unwrap();
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(r);
+            }
+            let first = ms[0];
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "resampler {src} -> {dev}: first {first:.2} ms, median of 7 {:.2} ms",
+                ms[ms.len() / 2]
+            );
+        }
+    }
 }

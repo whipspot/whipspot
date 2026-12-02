@@ -146,8 +146,8 @@ use whipspot_ui::skin::{
 use whipspot_ui::theme::ThemeId;
 use whipspot_ui::tray::{TrayMenu, icon_rgba};
 use whipspot_ui::{
-    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, Mode, NativeUi, QueueDrag, Route, Tab,
-    UiPrefs,
+    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, MenuDemo, Mode, NativeUi, QueueDrag,
+    Route, SearchKind, Tab, UiPrefs,
 };
 
 const SMOKE_FRAMES: u32 = 60;
@@ -344,6 +344,9 @@ struct Setup {
     collab: bool,
     /// The updater's state (the About card's Updates block).
     update: UpdateDemo,
+    /// The demo provider also searches albums and playlists (the Search page's chips). Off in
+    /// every shot but the chips' own, so the plain Search shots stay the songs-only page.
+    search_kinds: bool,
 }
 
 impl Setup {
@@ -362,6 +365,7 @@ impl Setup {
             helper_status: false,
             collab: false,
             update: UpdateDemo::None,
+            search_kinds: false,
         }
     }
 }
@@ -383,6 +387,7 @@ fn player(rt: &tokio::runtime::Runtime, setup: Setup) -> anyhow::Result<PlayerHa
         helper_status,
         collab,
         update,
+        search_kinds,
     } = setup;
     let setup = EngineSetup::Output {
         output: Box::new(ClockedOutput::new(DEMO_RATE)),
@@ -392,6 +397,9 @@ fn player(rt: &tokio::runtime::Runtime, setup: Setup) -> anyhow::Result<PlayerHa
     let mut demo = DemoProvider::new(ctx, logged_in);
     if read_only_likes {
         demo = demo.read_only_likes();
+    }
+    if !search_kinds {
+        demo = demo.without_search_kinds();
     }
     if helper_status {
         demo = demo.with_helper_status("Update", "Helper 2026.10.26, runtime 0.18.0");
@@ -586,6 +594,12 @@ struct Shot {
     replay: Option<ReplayGainMode>,
     /// The About card's update state.
     update: UpdateDemo,
+    /// The demo provider searches albums and playlists too (see [`Setup::search_kinds`]).
+    search_kinds: bool,
+    /// The Search page's chip on show.
+    search_kind: Option<SearchKind>,
+    /// A right-click menu held open.
+    menu: Option<MenuDemo>,
     size: (u32, u32),
     scale: f32,
 }
@@ -623,6 +637,9 @@ impl Shot {
             folders: None,
             replay: None,
             update: UpdateDemo::None,
+            search_kinds: false,
+            search_kind: None,
+            menu: None,
             size: DUMP_SIZE,
             scale: 1.0,
         }
@@ -778,6 +795,37 @@ fn shots() -> Vec<Shot> {
         // The search field's clear button shows while it has text ("a" in the Search shots).
         Shot::new("a-search@1x", ThemeId::A, Route::Search),
         Shot::new("b-search@1x", ThemeId::B, Route::Search),
+        // The right-click menus (D11), held open: a track row's (the Liked list) and an album
+        // card's (the Albums grid).
+        Shot {
+            menu: Some(MenuDemo::Track),
+            ..Shot::new("c-track-menu@1x", c, Route::Liked)
+        },
+        Shot {
+            menu: Some(MenuDemo::Card),
+            ..Shot::new("c-card-menu@1x", c, Route::Albums)
+        },
+        // The Search page's chips (D10): the demo provider also searches albums and playlists.
+        Shot {
+            search_kinds: true,
+            ..Shot::new("c-search-songs@1x", c, Route::Search)
+        },
+        Shot {
+            search_kinds: true,
+            search_kind: Some(SearchKind::Albums),
+            ..Shot::new("c-search-albums@1x", c, Route::Search)
+        },
+        Shot {
+            search_kinds: true,
+            search_kind: Some(SearchKind::Playlists),
+            ..Shot::new("c-search-playlists@1x", c, Route::Search)
+        },
+        Shot {
+            search_kinds: true,
+            search_kind: Some(SearchKind::Albums),
+            size: MIN_DUMP_SIZE,
+            ..Shot::new("c-search-albums-min@1x", c, Route::Search)
+        },
         Shot {
             logged_in: false,
             ..Shot::new("c-account@1x", c, Route::Account)
@@ -1167,6 +1215,7 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
             helper_status: shot.helper_status,
             collab: shot.collab,
             update: shot.update,
+            search_kinds: shot.search_kinds,
         },
     )?;
     if let Some(mode) = shot.replay {
@@ -1187,6 +1236,8 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
         queue_drag: shot.queue_drag,
         tour: shot.tour,
         group: shot.group,
+        search_kind: shot.search_kind,
+        menu: shot.menu,
     };
     let mut script = script_for(shot, &handle, force)?;
     script

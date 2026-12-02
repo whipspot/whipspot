@@ -171,12 +171,18 @@ impl PlayerHost {
 
     /// Token -> session. On failure also publishes an `error` event so a UI that is only
     /// listening to events can leave its "waiting" state; the command still returns the error.
-    async fn ensure_ready(&self) -> Result<(), Error> {
+    ///
+    /// `why` is a fixed word for the debug log of how long the session took ("on play", ...).
+    /// `announce` tells whether replacing a session that was lost is announced
+    /// ([`UiEvent::SessionLost`]): a command on a track that was loaded announces it (what it had
+    /// loaded is gone), a load does not (it replaces everything). The warn log is always written.
+    async fn ensure_ready(&self, why: &'static str, announce: bool) -> Result<(), Error> {
         if self.backend.session_state() == SessionState::Valid {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let _g = self.connect_lock.lock().await;
-        let result = self.connect_locked().await;
+        let result = self.connect_timed(why, started, announce).await;
         if let Err(e) = &result {
             log::warn!("spotify playback: session not ready: {e}");
             self.emit(UiEvent::error(e.to_string()));
@@ -184,22 +190,63 @@ impl PlayerHost {
         result
     }
 
+    /// [`Self::connect_locked`] with the debug line of how long the session took since `started`
+    /// (`why` is a fixed word). The connect lock is held by the caller.
+    async fn connect_timed(
+        &self,
+        why: &'static str,
+        started: std::time::Instant,
+        announce: bool,
+    ) -> Result<(), Error> {
+        let result = self.connect_locked(announce).await;
+        log::debug!(
+            "spotify playback: session {} in {} ms ({why})",
+            if result.is_ok() { "ready" } else { "failed" },
+            started.elapsed().as_millis()
+        );
+        result
+    }
+
+    /// Opens the playback session ahead of the first track (D12), so the first Play does not
+    /// wait for the token and the connect. It loads nothing, writes nothing to the engine and
+    /// publishes no event (a failure is only logged: the first play connects as it always did).
+    /// It takes the same lock as every connect, so a play that comes meanwhile waits for it and
+    /// finds the session open. Only a host that never connected is warmed: a session that was
+    /// lost is the next play's to replace.
+    pub async fn warm_up(&self) {
+        if self.backend.session_state() != SessionState::None {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let _g = self.connect_lock.lock().await;
+        if self.backend.session_state() != SessionState::None {
+            return;
+        }
+        // Nothing was loaded, so nothing is announced.
+        if let Err(e) = self.connect_timed("warm-up", started, false).await {
+            log::warn!("spotify playback: warm-up failed: {e}");
+        }
+    }
+
     /// For commands that only make sense once a track has been loaded: `Ok(false)` when no session
     /// was ever opened (nothing to control, nothing is touched), otherwise as [`Self::ensure_ready`]
-    /// (a session that died is replaced).
-    async fn ensure_existing_session(&self) -> Result<bool, Error> {
+    /// (a session that died is replaced, and the loss is announced: the track it had loaded is
+    /// gone, which the core recovers from).
+    async fn ensure_existing_session(&self, why: &'static str) -> Result<bool, Error> {
         if self.backend.session_state() == SessionState::None {
             return Ok(false);
         }
-        self.ensure_ready().await.map(|()| true)
+        self.ensure_ready(why, true).await.map(|()| true)
     }
 
-    async fn connect_locked(&self) -> Result<(), Error> {
+    async fn connect_locked(&self, announce: bool) -> Result<(), Error> {
         match self.backend.session_state() {
             SessionState::Valid => return Ok(()),
             SessionState::Invalid => {
                 log::warn!("spotify playback: session lost, reconnecting");
-                self.emit(UiEvent::SessionLost)
+                if announce {
+                    self.emit(UiEvent::SessionLost)
+                }
             }
             SessionState::None => log::info!("spotify playback: opening a session"),
         }
@@ -234,7 +281,8 @@ impl PlayerHost {
             return Err(Error::InvalidUri);
         };
         log::debug!("spotify playback: load {uri} play={play} at {position_ms} ms");
-        self.ensure_ready().await?;
+        // A load replaces whatever the lost session had: nothing to announce.
+        self.ensure_ready("on play", false).await?;
         let r = self.backend.load(&uri, play, position_ms);
         if let Err(e) = &r {
             log::warn!("spotify playback: load failed: {e}");
@@ -244,7 +292,7 @@ impl PlayerHost {
 
     /// Resume. No session yet means nothing is loaded: a no-op, never a connect.
     pub async fn play(&self) -> Result<(), Error> {
-        if !self.ensure_existing_session().await? {
+        if !self.ensure_existing_session("on resume").await? {
             return Ok(());
         }
         self.backend.play();
@@ -266,7 +314,7 @@ impl PlayerHost {
 
     /// As [`PlayerHost::play`]: a no-op without a session.
     pub async fn seek(&self, position_ms: u32) -> Result<(), Error> {
-        if !self.ensure_existing_session().await? {
+        if !self.ensure_existing_session("on seek").await? {
             return Ok(());
         }
         self.backend.seek(position_ms);
@@ -541,6 +589,67 @@ mod tests {
         r.host.play().await.unwrap();
         assert_eq!(drain(&mut r.events), [UiEvent::SessionLost]);
         assert_eq!(r.backend.connects().len(), 2);
+    }
+
+    // D15: a load replaces everything the lost session had, so it reconnects quietly.
+    #[tokio::test]
+    async fn a_load_that_finds_a_dead_session_reconnects_without_announcing_it() {
+        let mut r = rig(true);
+        r.host.load(URI, true, 0).await.unwrap();
+        drain(&mut r.events);
+        r.backend.set_state(SessionState::Invalid);
+        r.host.load(URI, true, 5_000).await.unwrap();
+        assert!(drain(&mut r.events).is_empty(), "no SessionLost for a load");
+        assert_eq!(r.backend.connects().len(), 2);
+        assert_eq!(
+            r.backend.calls().last().map(String::as_str),
+            Some(format!("load {URI} true 5000").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seek_that_finds_a_dead_session_announces_it_and_the_warm_up_never_does() {
+        let mut r = rig(true);
+        r.host.load(URI, true, 0).await.unwrap();
+        drain(&mut r.events);
+        r.backend.set_state(SessionState::Invalid);
+        r.host.seek(1_000).await.unwrap();
+        assert_eq!(drain(&mut r.events), [UiEvent::SessionLost]);
+        // The warm-up only ever opens a session that never was: nothing to announce, and a lost
+        // one is left to the next command.
+        let mut fresh = rig(true);
+        fresh.host.warm_up().await;
+        assert_eq!(fresh.backend.connects().len(), 1);
+        assert!(drain(&mut fresh.events).is_empty());
+        fresh.backend.set_state(SessionState::Invalid);
+        fresh.host.warm_up().await;
+        assert_eq!(
+            fresh.backend.connects().len(),
+            1,
+            "a lost session is not warmed"
+        );
+        assert!(drain(&mut fresh.events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_reconnect_still_publishes_the_error_after_the_loss() {
+        let mut r = rig(true);
+        r.host.load(URI, true, 0).await.unwrap();
+        drain(&mut r.events);
+        r.backend.set_state(SessionState::Invalid);
+        r.backend
+            .results
+            .lock()
+            .unwrap()
+            .extend([Err(ConnectError::Failed), Err(ConnectError::Failed)]);
+        assert_eq!(r.host.play().await, Err(Error::SessionUnavailable));
+        assert_eq!(
+            drain(&mut r.events),
+            [
+                UiEvent::SessionLost,
+                UiEvent::error(Error::SessionUnavailable.to_string())
+            ]
+        );
     }
 
     #[tokio::test]

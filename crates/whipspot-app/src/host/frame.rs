@@ -1,5 +1,7 @@
 //! One UI frame, shared by the window host and the headless dump so both draw the same way.
 
+use std::time::{Duration, Instant};
+
 use lune_ui::input::{FrameOutput, RawInput, keymap};
 use lune_ui::lunegit_dark::THEME;
 use lune_ui::motion::{Cadence, MotionTier};
@@ -71,5 +73,65 @@ pub(super) fn params(size: (u32, u32), scale: f32) -> FrameParams {
         blur_sigma: BLUR_SIGMA * scale,
         saturation: BACKDROP_SATURATION,
         ..FrameParams::default()
+    }
+}
+
+/// A frame (view build plus render) longer than this is logged at debug level.
+const SLOW_FRAME: Duration = Duration::from_millis(50);
+/// At most one slow-frame line per this interval.
+const SLOW_FRAME_LOG_EVERY: Duration = Duration::from_secs(1);
+
+/// Logs a slow UI frame, numbers only, at most once a second (the first-play diagnosis).
+#[derive(Default)]
+pub(super) struct SlowFrames {
+    last: Option<Instant>,
+    /// Slow frames not logged since the last line.
+    quiet: u32,
+}
+
+impl SlowFrames {
+    /// Records one frame whose view build took `build` and whose draw and present took `draw`,
+    /// finished at `now`. Returns whether a line was logged.
+    pub(super) fn record(&mut self, build: Duration, draw: Duration, now: Instant) -> bool {
+        if build + draw <= SLOW_FRAME {
+            return false;
+        }
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < SLOW_FRAME_LOG_EVERY)
+        {
+            self.quiet = self.quiet.saturating_add(1);
+            return false;
+        }
+        log::debug!(
+            "ui frame: slow, {} ms (build {} ms, draw {} ms), {} more since the last line",
+            (build + draw).as_millis(),
+            build.as_millis(),
+            draw.as_millis(),
+            self.quiet
+        );
+        self.last = Some(now);
+        self.quiet = 0;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_frames_log_at_most_once_a_second() {
+        let mut s = SlowFrames::default();
+        let t0 = Instant::now();
+        let fast = Duration::from_millis(10);
+        let slow = Duration::from_millis(45);
+        assert!(!s.record(fast, fast, t0), "20 ms is not slow");
+        assert!(!s.record(Duration::from_millis(25), Duration::from_millis(25), t0));
+        assert!(s.record(slow, slow, t0), "90 ms is slow");
+        assert!(!s.record(slow, slow, t0 + Duration::from_millis(500)));
+        assert_eq!(s.quiet, 1);
+        assert!(s.record(slow, slow, t0 + Duration::from_millis(1000)));
+        assert_eq!(s.quiet, 0);
     }
 }

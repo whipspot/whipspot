@@ -104,6 +104,30 @@ impl Library for SpotifyProvider {
         })
     }
 
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        Box::pin(async move {
+            logged(self.api.search_albums(query, offset).await, || {
+                format!("album search offset {offset}")
+            })
+        })
+    }
+
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        Box::pin(async move {
+            logged(self.api.search_playlists(query, offset).await, || {
+                format!("playlist search offset {offset}")
+            })
+        })
+    }
+
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {
         Box::pin(async move {
             logged(self.api.liked(uris).await, || {

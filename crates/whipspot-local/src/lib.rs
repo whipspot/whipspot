@@ -300,6 +300,8 @@ impl Provider for LocalProvider {
                 likes: true,
                 explore: true,
                 save_albums: false,
+                search_albums: true,
+                search_playlists: true,
             },
             auth_steps: vec![],
         }
@@ -420,6 +422,22 @@ impl Library for LocalProvider {
         offset: u32,
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         let page = self.shared.catalog().search(query, offset);
+        Box::pin(async move { Ok(page) })
+    }
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        let page = self.shared.catalog().search_albums(query, offset);
+        Box::pin(async move { Ok(page) })
+    }
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        let page = self.shared.catalog().search_playlists(query, offset);
         Box::pin(async move { Ok(page) })
     }
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {

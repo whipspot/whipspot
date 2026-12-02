@@ -267,6 +267,16 @@ pub(crate) struct Control {
     /// provider (the takeover took it), so the track shown (the remote's) is loaded nowhere and
     /// an op would reach no one. [`Control::op`] handles the ops itself then.
     unloaded: bool,
+    /// A Play was sent and no provider report of the play state has come since: the user wants
+    /// the track playing, whatever the state shows (the provider's `Done` for the op can
+    /// arrive before or after a [`UiEvent::SessionLost`], and clears nothing here).
+    play_wanted: bool,
+    /// A Seek was sent and no provider report has come since: where the track is meant to be
+    /// when the state shows the older position.
+    seek_target: Option<u32>,
+    /// The load a session recovery started (its `seq`): if it fails, the one notice says the
+    /// session was lost rather than that the track could not play.
+    recovering: Option<u64>,
     /// The update flow; `None` without an updater (the status stays `Unavailable`).
     updates: Option<Updates>,
 }
@@ -317,6 +327,9 @@ impl Control {
             applied: PowerMode::Normal,
             remote: None,
             unloaded: false,
+            play_wanted: false,
+            seek_target: None,
+            recovering: None,
             updates,
         }
     }
@@ -647,6 +660,17 @@ impl Control {
     /// moves the position shown (Play starts there), Stop is the stop it already is, and Pause
     /// has nothing to pause.
     fn op(&mut self, op: Op) {
+        // What the user asked for, kept until a provider report shows it happened (a session
+        // lost in between is recovered from it).
+        match op {
+            Op::Play => self.play_wanted = true,
+            Op::Pause => self.play_wanted = false,
+            Op::Stop => {
+                self.play_wanted = false;
+                self.seek_target = None;
+            }
+            Op::Seek(ms) => self.seek_target = Some(ms),
+        }
         if !self.unloaded || self.pending.is_some() {
             let _ = self.transport.send(TransportCmd::Op(op));
             return;
@@ -902,6 +926,9 @@ impl Control {
             self.error(texts::NOT_A_TRACK);
             return false;
         }
+        // A load replaces everything the user asked of the old one.
+        self.play_wanted = false;
+        self.seek_target = None;
         self.seq += 1;
         let cmd = TransportCmd::Load {
             seq: self.seq,
@@ -981,6 +1008,7 @@ impl Control {
         let Some(p) = self.pending.take() else {
             return;
         };
+        let recovered = self.recovering.take() == Some(seq);
         if let Some(provider) = provider {
             if let Some(h) = self.held.as_mut().filter(|h| h.seq == seq) {
                 // Committed once the old track's queued audio has been heard; meanwhile the
@@ -1013,7 +1041,49 @@ impl Control {
                 (s.position_ms, s.position_at) = p.restore_pos;
             }),
         }
-        self.error(texts::LOAD_FAILED);
+        // A recovery that failed is the one notice a lost session ever shows.
+        self.error(if recovered {
+            texts::SESSION_LOST
+        } else {
+            texts::LOAD_FAILED
+        });
+    }
+
+    /// The provider's session was replaced: what it had loaded is gone (D15). The track stays
+    /// shown at its position as loaded nowhere (`unloaded`, as after a remote), with no notice;
+    /// when the user was playing or had just pressed Play it loads again there at once, else the
+    /// next Play does. Remote mode and a load already on its way need nothing: the remote's
+    /// playback stack had nothing loaded, and the load replaces everything.
+    fn session_lost(&mut self) {
+        if self.remote.is_some() || self.pending.is_some() {
+            return;
+        }
+        let st = self.state();
+        let Some(np) = st.current.as_ref() else {
+            self.set_play_state(PlayState::Stopped, None);
+            return;
+        };
+        let track = np.track.clone();
+        let position = self.seek_target.unwrap_or_else(|| st.position_now());
+        let resume = self.play_wanted || st.play_state == PlayState::Playing;
+        self.play_wanted = false;
+        self.seek_target = None;
+        self.unloaded = true;
+        let shown = if st.play_state == PlayState::Stopped && !resume {
+            PlayState::Stopped
+        } else {
+            PlayState::Paused
+        };
+        self.set_play_state(shown, Some(position));
+        if resume {
+            let start = Start {
+                position_ms: position,
+                play: true,
+            };
+            if self.start_load_at(track, Commit::Keep, start) {
+                self.recovering = Some(self.seq);
+            }
+        }
     }
 
     /// Make a loaded track current. A fallback (a superseded load committed after the newest
@@ -1182,8 +1252,7 @@ impl Control {
         }
         let (uri, change) = match e {
             UiEvent::SessionLost => {
-                self.set_play_state(PlayState::Stopped, None);
-                self.error(texts::SESSION_LOST);
+                self.session_lost();
                 return;
             }
             UiEvent::Error { .. } => {
@@ -1285,10 +1354,14 @@ impl Control {
         }
         match change {
             Ev::State(ps, pos) => {
+                // The provider says what it does: what was asked has happened (or not).
+                self.play_wanted = false;
+                self.seek_target = None;
                 let pos = pos.map(|ms| self.heard(ms));
                 self.set_play_state(ps, pos);
             }
             Ev::Position(ms) => {
+                self.seek_target = None;
                 let ms = self.heard(ms);
                 self.set_position(ms);
             }
@@ -1845,6 +1918,14 @@ impl Control {
                     LibraryQuery::Search { query, offset } => {
                         lib.search(&query, offset).await.map(LibraryPage::Tracks)
                     }
+                    LibraryQuery::SearchAlbums { query, offset } => lib
+                        .search_albums(&query, offset)
+                        .await
+                        .map(LibraryPage::Albums),
+                    LibraryQuery::SearchPlaylists { query, offset } => lib
+                        .search_playlists(&query, offset)
+                        .await
+                        .map(LibraryPage::Playlists),
                     LibraryQuery::Artist { uri } => lib.artist(&uri).await.map(LibraryPage::Artist),
                     LibraryQuery::Album { uri } => {
                         lib.album(&uri).await.map(LibraryPage::AlbumDetail)

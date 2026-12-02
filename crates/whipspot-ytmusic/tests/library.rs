@@ -79,6 +79,10 @@ async fn every_library_call_while_logged_out_is_the_fixed_error() {
         lib.album_tracks(&album_uri(ALBUM), 0).await.unwrap_err(),
         lib.search("night", 0).await.unwrap_err(),
         lib.search("", 0).await.unwrap_err(),
+        lib.search_albums("night", 0).await.unwrap_err(),
+        lib.search_albums("", 0).await.unwrap_err(),
+        lib.search_playlists("road", 0).await.unwrap_err(),
+        lib.search_playlists("", 0).await.unwrap_err(),
         lib.liked(&uris).await.unwrap_err(),
         lib.set_liked(&uris[0], true).await.unwrap_err(),
         lib.artist(&artist_uri(ARTISTS[0].1)).await.unwrap_err(),
@@ -425,6 +429,136 @@ async fn the_older_kind_of_continuation_puts_the_token_in_the_url() {
     assert!(search[1].url.contains("ctoken=s."), "{}", search[1].url);
     assert_eq!(search[1].body["query"], "night");
     assert_eq!(search[0].body["params"], "EgWKAQIIAWoMEA4QChADEAQQCRAF");
+}
+
+#[tokio::test]
+async fn album_and_playlist_search_send_their_filters_and_page_by_continuation() {
+    let rig = logged_in().await;
+    rig.yt.set_page_size(2);
+    let lib = lib(&rig);
+    // "Record" matches four releases by title: two pages of two.
+    let a0 = lib.search_albums("  record ", 0).await.unwrap();
+    assert_eq!(a0.items.len(), 2);
+    let a1 = lib
+        .search_albums("record", a0.next_offset.unwrap())
+        .await
+        .unwrap();
+    assert_eq!((a1.items.len(), a1.next_offset), (2, None));
+    let mut seen: Vec<&str> = a0
+        .items
+        .iter()
+        .chain(&a1.items)
+        .map(|a| a.name.as_str())
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        [
+            "First Record",
+            "Fourth Record",
+            "Second Record",
+            "Third Record"
+        ]
+    );
+    let first = &a0.items[0];
+    assert_eq!(first.uri, album_uri("MPREb_other000001"));
+    assert_eq!((first.kind, first.year), (AlbumKind::Album, Some(2020)));
+    assert!(first.artist.starts_with("Artist") || first.artist == "Album Artist");
+    // Only thumbnails on the allowed hosts survive.
+    assert!(!first.images.is_empty());
+    assert!(
+        first
+            .images
+            .iter()
+            .all(|i| i.url.starts_with("https://") && !i.url.contains("evil.example"))
+    );
+    // Playlists: one match, with the size read from the subtitle.
+    let p = lib.search_playlists("ROAD", 0).await.unwrap();
+    assert_eq!((p.items.len(), p.skipped, p.next_offset), (1, 0, None));
+    assert_eq!(p.items[0].id, playlist_uri(PLAYLIST_ONE));
+    assert_eq!(
+        (p.items[0].name.as_str(), p.items[0].track_count),
+        ("Road Trip", Some(3))
+    );
+    // Nothing found and nothing asked for are empty pages.
+    assert!(
+        lib.search_albums("zzzz-none", 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        lib.search_playlists("zzzz-none", 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let before = rig.yt.posts_to("search").len();
+    assert!(lib.search_albums("   ", 0).await.unwrap().items.is_empty());
+    assert!(lib.search_playlists("", 0).await.unwrap().items.is_empty());
+    assert_eq!(rig.yt.posts_to("search").len(), before, "nothing was sent");
+
+    let search = rig.yt.posts_to("search");
+    assert_eq!(search[0].body["params"], ALBUMS_PARAMS);
+    assert_eq!(search[0].body["query"], "record");
+    assert!(search[1].url.contains("ctoken=s."), "{}", search[1].url);
+    assert_eq!(search[1].body["params"], ALBUMS_PARAMS);
+    let playlists_call = search
+        .iter()
+        .find(|c| c.body["params"] == PLAYLISTS_PARAMS)
+        .expect("a playlist search");
+    assert_eq!(playlists_call.body["query"], "ROAD");
+}
+
+#[test]
+fn search_rows_of_another_type_are_skipped_and_counted_and_bad_rows_never_panic() {
+    let album = search_album_row(&RELEASES[0]);
+    let playlist = search_playlist_row(PLAYLIST_ONE, "Road Trip", 3);
+    let artist = json!({"musicResponsiveListItemRenderer": {
+        "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartistA0000000000000001"}},
+        "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist A"}]}}}],
+    }});
+    // A radio is a playlist-like browse id that is not a playlist of ours; a song has no browse id.
+    let radio = search_playlist_row("x", "Mix", 0);
+    let mut radio = radio;
+    radio["musicResponsiveListItemRenderer"]["navigationEndpoint"]["browseEndpoint"]["browseId"] =
+        json!("RDCLAK5uy_fakeradio");
+    let song = row(&SONGS[0], Layout::Search, false);
+    let no_title = json!({"musicResponsiveListItemRenderer": {
+        "navigationEndpoint": {"browseEndpoint": {"browseId": RELEASES[1].id}}}});
+    let shelf = |rows: Vec<Value>| {
+        json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {
+            "content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {
+                "contents": rows}}]}}}}]}}})
+    };
+    let mixed = shelf(vec![
+        artist.clone(),
+        album.clone(),
+        playlist.clone(),
+        radio,
+        song,
+        no_title,
+        json!(null),
+        json!("text"),
+    ]);
+    let albums = parse::search_albums_page(&mixed).expect("a page");
+    // Only the album row parses. A null and a text entry are not rows at all: `raw` and
+    // `skipped` count rows, of which five are of another type or incomplete.
+    assert_eq!((albums.items.len(), albums.skipped, albums.raw), (1, 5, 6));
+    assert_eq!(albums.items[0].uri, album_uri(ALBUM));
+    let playlists = parse::search_playlists_page(&mixed).expect("a page");
+    assert_eq!((playlists.items.len(), playlists.skipped), (1, 5));
+    assert_eq!(playlists.items[0].id, playlist_uri(PLAYLIST_ONE));
+    // No results is an empty page; a non-object is no page.
+    let empty = json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {
+        "content": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": []}}]}}}}]}}});
+    assert_eq!(
+        parse::search_albums_page(&empty).map(|p| p.items.len()),
+        Some(0)
+    );
+    assert!(parse::search_playlists_page(&json!([1, 2])).is_none());
 }
 
 #[tokio::test]
@@ -1623,6 +1757,22 @@ fn run_parsers(v: &Value) {
             assert!(ids::parse_playlist_uri(&i.id).is_some());
             assert!(i.name.chars().count() <= MAX_TEXT && i.images.len() <= MAX_IMAGES);
         }
+    }
+    if let Some(p) = parse::search_playlists_page(v) {
+        assert!(p.items.len() <= MAX_ITEMS);
+        for i in &p.items {
+            assert!(ids::parse_playlist_uri(&i.id).is_some());
+            assert!(i.name.chars().count() <= MAX_TEXT && i.images.len() <= MAX_IMAGES);
+        }
+    }
+    if let Some(p) = parse::search_albums_page(v) {
+        assert!(p.items.len() <= MAX_ITEMS);
+        for i in &p.items {
+            assert!(ids::parse_album_uri(&i.id).is_some());
+            assert!(i.name.chars().count() <= MAX_TEXT && i.artist.chars().count() <= MAX_TEXT);
+            assert!(i.images.len() <= MAX_IMAGES);
+        }
+        check_albums(&p.items);
     }
     if let Some(p) = parse::albums_page(v) {
         assert!(p.items.len() <= MAX_ITEMS);

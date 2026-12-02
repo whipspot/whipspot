@@ -415,6 +415,8 @@ pub struct DemoProvider {
     likes_writable: bool,
     /// An action button text and a status line on the "play" step; none by default.
     helper: Option<Helper>,
+    /// Whether `caps.search_albums` and `caps.search_playlists` are declared (on by default).
+    search_kinds: bool,
     /// Keeps the event channel open; the demo emits no events.
     _ctx: ProviderContext,
 }
@@ -450,6 +452,7 @@ impl DemoProvider {
             saved: Mutex::new(saved),
             likes_writable: true,
             helper: None,
+            search_kinds: true,
             _ctx: ctx,
         }
     }
@@ -458,6 +461,13 @@ impl DemoProvider {
     /// false and `set_liked` is refused.
     pub fn read_only_likes(mut self) -> Self {
         self.likes_writable = false;
+        self
+    }
+
+    /// Declare no album or playlist search (`caps.search_albums` and `caps.search_playlists`
+    /// off), as a provider that only finds songs does; the demo's Search shots of that page use it.
+    pub fn without_search_kinds(mut self) -> Self {
+        self.search_kinds = false;
         self
     }
 
@@ -590,6 +600,8 @@ impl Provider for DemoProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
+                search_albums: self.search_kinds,
+                search_playlists: self.search_kinds,
             },
             auth_steps: vec![
                 AuthStepInfo {
@@ -851,6 +863,64 @@ impl Library for DemoProvider {
                 next_offset,
                 total,
                 truncated: false,
+            })
+        })
+    }
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        Box::pin(async move {
+            self.require_login()?;
+            let q = query.trim().to_lowercase();
+            let hits: Vec<Album> = if q.is_empty() {
+                Vec::new()
+            } else {
+                self.content
+                    .albums
+                    .iter()
+                    .map(|(a, _)| a)
+                    .filter(|a| {
+                        a.name.to_lowercase().contains(&q) || a.artist.to_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            let (items, next_offset, total) = page(&hits, offset);
+            Ok(AlbumPage {
+                items,
+                skipped: 0,
+                next_offset,
+                total,
+            })
+        })
+    }
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        Box::pin(async move {
+            self.require_login()?;
+            let q = query.trim().to_lowercase();
+            let hits: Vec<Playlist> = if q.is_empty() {
+                Vec::new()
+            } else {
+                self.content
+                    .playlists
+                    .iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| p.name.to_lowercase().contains(&q))
+                    .cloned()
+                    .collect()
+            };
+            let (items, next_offset, total) = page(&hits, offset);
+            Ok(PlaylistPage {
+                items,
+                skipped: 0,
+                next_offset,
+                total,
             })
         })
     }

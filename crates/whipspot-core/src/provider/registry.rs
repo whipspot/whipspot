@@ -9,8 +9,9 @@ use super::Provider;
 pub enum RegisterError {
     InvalidId,
     Duplicate,
-    /// `caps.library` disagrees with `library().is_some()`, or `caps.likes` or `caps.explore` is
-    /// set without one, or `caps.save_albums` without `likes`.
+    /// `caps.library` disagrees with `library().is_some()`, or `caps.likes`, `caps.explore`,
+    /// `caps.search_albums` or `caps.search_playlists` is set without one, or `caps.save_albums`
+    /// without `likes`.
     LibraryMismatch,
 }
 
@@ -57,7 +58,8 @@ impl ProviderRegistry {
         }
         let c = info.caps;
         if c.library != p.library().is_some()
-            || ((c.likes || c.explore || c.save_albums) && !c.library)
+            || ((c.likes || c.explore || c.save_albums || c.search_albums || c.search_playlists)
+                && !c.library)
             || (c.save_albums && !c.likes)
         {
             return Err(RegisterError::LibraryMismatch);
@@ -193,6 +195,25 @@ mod tests {
             .with_caps_likes(true)
             .with_caps_save_albums(true)
             .with_caps_explore(true);
+        r.register(Arc::new(ok)).unwrap();
+    }
+
+    #[test]
+    fn register_refuses_album_and_playlist_search_without_a_library() {
+        let mut r = ProviderRegistry::new();
+        let a = FakeProvider::new("a", false).with_caps_search_albums(true);
+        assert_eq!(
+            r.register(Arc::new(a)).unwrap_err(),
+            RegisterError::LibraryMismatch
+        );
+        let b = FakeProvider::new("b", false).with_caps_search_playlists(true);
+        assert_eq!(
+            r.register(Arc::new(b)).unwrap_err(),
+            RegisterError::LibraryMismatch
+        );
+        let ok = FakeProvider::new("c", true)
+            .with_caps_search_albums(true)
+            .with_caps_search_playlists(true);
         r.register(Arc::new(ok)).unwrap();
     }
 

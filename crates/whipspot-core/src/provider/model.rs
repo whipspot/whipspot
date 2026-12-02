@@ -245,6 +245,12 @@ pub struct Capabilities {
     /// `Library::liked` and `set_liked` also take album URIs (needs `likes`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save_albums: bool,
+    /// The library searches albums (`Library::search_albums`; needs `library`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub search_albums: bool,
+    /// The library searches playlists (`Library::search_playlists`; needs `library`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub search_playlists: bool,
 }
 
 /// One text input of a login step.
@@ -435,6 +441,8 @@ mod tests {
                 likes: false,
                 explore: false,
                 save_albums: false,
+                search_albums: false,
+                search_playlists: false,
             },
             auth_steps: vec![],
         };
@@ -449,6 +457,13 @@ mod tests {
             serde_json::to_string(&on)
                 .unwrap()
                 .contains(r#""likes":false,"explore":true,"saveAlbums":true}"#)
+        );
+        on.caps.search_albums = true;
+        on.caps.search_playlists = true;
+        assert!(
+            serde_json::to_string(&on)
+                .unwrap()
+                .contains(r#""saveAlbums":true,"searchAlbums":true,"searchPlaylists":true}"#)
         );
     }
 }

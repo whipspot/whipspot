@@ -295,7 +295,8 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         SpotifyOutput::Core,
     )
     .with_quality(spotify_quality(quality))
-    .with_library_watch();
+    .with_library_watch()
+    .with_playback_warmup();
     if let Some(device_id) = settings.ensure_connect_device_id().map(str::to_owned) {
         let host = gethostname::gethostname();
         spotify = spotify.with_connect(ConnectOptions {
@@ -454,6 +455,11 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         opts,
     )?;
     log::info!("window closed");
+    // The shutdown phases, each in ms (debug level, numbers only): the windows are gone already.
+    let phase = |t: std::time::Instant, what: &str| {
+        log::debug!("shutdown: {what} took {} ms", t.elapsed().as_millis());
+    };
+    let started = std::time::Instant::now();
 
     settings.volume = handle.state().volume;
     settings.balance = handle.state().balance;
@@ -508,14 +514,22 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
     {
         log::warn!("could not save settings");
     }
+    phase(started, "settings");
 
     // The Connect device goes inactive in the user's Spotify apps instead of timing out; bounded,
     // so a stuck session never holds the exit.
+    let t = std::time::Instant::now();
     rt.block_on(async {
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, spotify.shutdown_connect()).await;
     });
+    phase(t, "connect device");
+    let t = std::time::Instant::now();
     drop(handle);
+    phase(t, "player handle");
+    let t = std::time::Instant::now();
     rt.shutdown_timeout(SHUTDOWN_GRACE);
+    phase(t, "runtime");
+    phase(started, "all");
     Ok(())
 }
 

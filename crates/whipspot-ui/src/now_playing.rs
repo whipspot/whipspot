@@ -5,6 +5,7 @@
 //! no empty box (MD75). Add and more have no function (MD53, MD75): only theme A's action row
 //! carries the like heart.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::draw::{
 };
 use crate::likes::{self, LikeBook};
 use crate::link::{self, Face, Place};
-use crate::lyrics as lyric_view;
+use crate::lyrics::{self as lyric_view, LyricScroll};
 use crate::theme::{Decor, Labels, Look, Rule};
 
 /// The block sits this much higher than the rect's centre: room for the visualiser's crest.
@@ -222,7 +223,28 @@ pub(crate) fn idle_want(
     }
 }
 
+thread_local! {
+    /// The idle view's hold zones this frame (D3): where a pointer move rests without waking the
+    /// sheet. Links are added by the shell from `link::rects_since`.
+    static ZONES: RefCell<Vec<Rect>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Starts a frame's list of hold zones.
+pub(crate) fn zones_begin() {
+    ZONES.with(|z| z.borrow_mut().clear());
+}
+
+/// The hold zones the idle view drew since [`zones_begin`] (its lyrics area and heart).
+pub(crate) fn zones_take() -> Vec<Rect> {
+    ZONES.with(|z| std::mem::take(&mut *z.borrow_mut()))
+}
+
+fn hold_zone(r: Rect) {
+    ZONES.with(|z| z.borrow_mut().push(r));
+}
+
 /// Draws the idle view of `model` in `rect` (the window less a caption's height top and bottom; the media control is hidden then).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn idle(
     ui: &mut Ui<'_>,
     rect: Rect,
@@ -231,6 +253,7 @@ pub(crate) fn idle(
     art: &mut ArtCache,
     likes: &mut LikeBook,
     player: &PlayerHandle,
+    scroll: Option<&mut LyricScroll>,
 ) {
     let state: &PlayerState = &model.state;
     let Some(now) = &state.current else {
@@ -260,6 +283,7 @@ pub(crate) fn idle(
                 shown,
                 cover_art,
                 (art, likes, player),
+                scroll,
             );
         }
     }
@@ -428,6 +452,7 @@ fn side(
     shown: Option<&Lyrics>,
     cover_art: Option<Art>,
     (art, likes, player): (&mut ArtCache, &mut LikeBook, &PlayerHandle),
+    scroll: Option<&mut LyricScroll>,
 ) {
     let Some(now) = &state.current else {
         return;
@@ -544,6 +569,7 @@ fn side(
         let hit = Rect::new(c.0 - 14.0, c.1 - 14.0, 28.0, 28.0);
         let writable = entry.likes_writable;
         let liked = likes.state(&track.uri);
+        hold_zone(hit);
         if likes::heart(ui, "idle-heart", hit, look, liked, writable, true) {
             likes.click(&track.uri, writable, player);
         }
@@ -551,14 +577,15 @@ fn side(
 
     if let (Body::Lyrics, Some(lyrics)) = (body, shown) {
         let position = u64::from(state.position_now());
+        hold_zone(m.lyrics);
         lyric_view::lyrics(
             ui,
             m.lyrics,
             m.cy,
             look,
             lyrics,
-            position,
-            track.duration_ms,
+            (position, track.duration_ms),
+            scroll.map(|s| (track.uri.as_str(), s)),
         );
         if state.play_state == PlayState::Playing
             && let Some(after) = lyric_view::repaint_in(lyrics, position)

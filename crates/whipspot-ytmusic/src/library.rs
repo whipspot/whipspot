@@ -58,6 +58,12 @@ const MAX_MORE_PAGES: usize = 5;
 const MAX_ALBUM_PROBES: usize = 8;
 /// InnerTube's filter for song results (`EgWKAQ` + songs + spelling correction on).
 const SONGS_FILTER: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+/// The same for album results (`EgWKAQ` + albums + spelling correction on). Read from ytmusicapi
+/// 1.12.4 (`parsers/search.py`), never seen live: see `docs/notes/youtube-music.md`.
+const ALBUMS_FILTER: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
+/// The same for playlist results (community playlists, spelling correction on); the `%3D` is
+/// part of the value as ytmusicapi sends it. Unverified, as [`ALBUMS_FILTER`].
+const PLAYLISTS_FILTER: &str = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
 
 /// One list the library pages through.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -68,6 +74,8 @@ enum ListKey {
     Playlist(String),
     Album(String),
     Search(String),
+    SearchAlbums(String),
+    SearchPlaylists(String),
     /// The full list of one group of an artist's releases: the "More" page's browse id and params.
     Releases(String, String),
 }
@@ -85,6 +93,10 @@ impl ListKey {
             ListKey::Playlist(id) => ("browse", json!({"browseId": format!("VL{id}")})),
             ListKey::Album(id) => ("browse", json!({"browseId": id})),
             ListKey::Search(q) => ("search", json!({"query": q, "params": SONGS_FILTER})),
+            ListKey::SearchAlbums(q) => ("search", json!({"query": q, "params": ALBUMS_FILTER})),
+            ListKey::SearchPlaylists(q) => {
+                ("search", json!({"query": q, "params": PLAYLISTS_FILTER}))
+            }
             ListKey::Releases(id, params) => ("browse", json!({"browseId": id, "params": params})),
         }
     }
@@ -333,6 +345,53 @@ impl Core {
             });
         }
         self.track_page(ListKey::Search(q), offset, None)
+    }
+
+    /// The cleaned search text; `None` for one that is empty (nothing to search for).
+    fn search_text(&self, query: &str) -> Result<Option<String>, LibraryError> {
+        self.begin()?;
+        let q = display_text(query, MAX_QUERY_CHARS);
+        Ok((!q.is_empty()).then_some(q))
+    }
+
+    fn search_albums(&self, query: &str, offset: u32) -> Result<AlbumPage, LibraryError> {
+        let Some(q) = self.search_text(query)? else {
+            return Ok(AlbumPage {
+                items: Vec::new(),
+                skipped: 0,
+                next_offset: None,
+                total: None,
+            });
+        };
+        let (page, next_offset, _) = self.page(&ListKey::SearchAlbums(q), offset, &|r| {
+            parse::search_albums_page(r)
+        })?;
+        Ok(AlbumPage {
+            items: page.items,
+            skipped: page.skipped,
+            next_offset,
+            total: None,
+        })
+    }
+
+    fn search_playlists(&self, query: &str, offset: u32) -> Result<PlaylistPage, LibraryError> {
+        let Some(q) = self.search_text(query)? else {
+            return Ok(PlaylistPage {
+                items: Vec::new(),
+                skipped: 0,
+                next_offset: None,
+                total: None,
+            });
+        };
+        let (page, next_offset, _) = self.page(&ListKey::SearchPlaylists(q), offset, &|r| {
+            parse::search_playlists_page(r)
+        })?;
+        Ok(PlaylistPage {
+            items: page.items,
+            skipped: page.skipped,
+            next_offset,
+            total: None,
+        })
     }
 
     fn liked(&self, uris: &[String]) -> Result<Vec<bool>, LibraryError> {
@@ -680,6 +739,24 @@ impl Library for YtLibrary {
     ) -> BoxFuture<'a, Result<TrackPage, LibraryError>> {
         let query = query.to_owned();
         blocking(self.0.clone(), move |c| c.search(&query, offset))
+    }
+
+    fn search_albums<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<AlbumPage, LibraryError>> {
+        let query = query.to_owned();
+        blocking(self.0.clone(), move |c| c.search_albums(&query, offset))
+    }
+
+    fn search_playlists<'a>(
+        &'a self,
+        query: &'a str,
+        offset: u32,
+    ) -> BoxFuture<'a, Result<PlaylistPage, LibraryError>> {
+        let query = query.to_owned();
+        blocking(self.0.clone(), move |c| c.search_playlists(&query, offset))
     }
 
     fn liked<'a>(&'a self, uris: &'a [String]) -> BoxFuture<'a, Result<Vec<bool>, LibraryError>> {

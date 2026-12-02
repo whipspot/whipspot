@@ -134,6 +134,10 @@ enum Source {
     PlaylistItems(String),
     AlbumTracks(String),
     Search(String),
+    /// The albums a search found.
+    SearchAlbums(String),
+    /// The playlists a search found.
+    SearchPlaylists(String),
     /// An album opened by its uri: the first page is the lookup, the rest are its tracks (the
     /// source becomes [`Source::AlbumTracks`] once the lookup names the album's id).
     AlbumDetail(String),
@@ -156,6 +160,14 @@ impl Source {
                 offset,
             },
             Source::Search(query) => LibraryQuery::Search {
+                query: query.clone(),
+                offset,
+            },
+            Source::SearchAlbums(query) => LibraryQuery::SearchAlbums {
+                query: query.clone(),
+                offset,
+            },
+            Source::SearchPlaylists(query) => LibraryQuery::SearchPlaylists {
                 query: query.clone(),
                 offset,
             },
@@ -248,6 +260,19 @@ impl<T> Slot<T> {
             total,
             ..Slot::new(Source::Liked, serial)
         }
+    }
+
+    /// Sets where the list stands (tests of the views over a list part-way through its pages).
+    #[cfg(test)]
+    pub(crate) fn set_paging(
+        &mut self,
+        next_offset: Option<u32>,
+        total: Option<u32>,
+        failed: bool,
+    ) {
+        self.next_offset = next_offset;
+        self.total = total;
+        self.failed = failed;
     }
 
     /// The list's size when the provider told it (a page's total), else `None`.
@@ -520,8 +545,26 @@ pub enum ListKind {
     OpenPlaylist,
     OpenAlbum,
     Search,
+    /// The albums a search found.
+    SearchAlbums,
+    /// The playlists a search found.
+    SearchPlaylists,
     /// One group of the open artist's releases.
     Releases(ReleaseGroup),
+}
+
+impl ListKind {
+    /// Whether a typed filter pages this list to its end (D8): the library's own track lists
+    /// (Liked, an open playlist or album), whose page sizes bound the requests (a provider's
+    /// Liked list is at most 40 pages). Search results never do: their pages can be small (10
+    /// rows, up to 100 requests) or of a size the server chooses, so a filter there covers the
+    /// rows that are loaded, and scrolling loads more.
+    pub fn filter_pages(self) -> bool {
+        matches!(
+            self,
+            ListKind::Liked | ListKind::OpenPlaylist | ListKind::OpenAlbum
+        )
+    }
 }
 
 /// A page taken apart: its items, the offset to ask for next and the list's total.
@@ -548,6 +591,13 @@ fn tracks_of(page: LibraryPage) -> Option<Taken<Track>> {
     }
 }
 
+/// The kinds a search asks for besides songs: what the provider's capabilities allow (D9, D10).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchKinds {
+    pub albums: bool,
+    pub playlists: bool,
+}
+
 /// The library side of the player surface.
 #[derive(Debug)]
 pub struct LibraryModel {
@@ -561,6 +611,10 @@ pub struct LibraryModel {
     pub open_album: Option<Open>,
     /// The search results, with the query that produced them.
     pub search: Option<Open>,
+    /// The albums and playlists the same search found; `None` when the provider cannot search
+    /// that kind (no request is made for it).
+    pub search_albums: Option<Slot<Album>>,
+    pub search_playlists: Option<Slot<Playlist>>,
     /// The artist page on show.
     pub open_artist: Option<ArtistOpen>,
     /// A release a Play on the artist page asked for (the request and whether to shuffle), and
@@ -594,6 +648,8 @@ impl LibraryModel {
             open_playlist: None,
             open_album: None,
             search: None,
+            search_albums: None,
+            search_playlists: None,
             open_artist: None,
             autoplay: None,
             ready_play: None,
@@ -701,6 +757,9 @@ impl LibraryModel {
             self.send(player, request);
         }
         for request in self.explore_requests() {
+            self.send(player, request);
+        }
+        for request in self.search_requests() {
             self.send(player, request);
         }
     }
@@ -858,9 +917,44 @@ impl LibraryModel {
         }
     }
 
+    /// The first request of each list of the search that has asked for nothing yet (songs, and the
+    /// kinds `kinds` allowed): a submit asks for every kind at once (D10).
+    fn search_requests(&mut self) -> Vec<Request> {
+        fn first<T>(slot: &mut Slot<T>, ids: &mut Ids, out: &mut Vec<Request>) {
+            if slot.next_offset == Some(0)
+                && slot.items.is_empty()
+                && let Some(r) = slot.request(ids)
+            {
+                out.push(r);
+            }
+        }
+        let ids = &mut self.ids;
+        let mut out = Vec::new();
+        if let Some(o) = &mut self.search {
+            first(&mut o.tracks, ids, &mut out);
+        }
+        if let Some(s) = &mut self.search_albums {
+            first(s, ids, &mut out);
+        }
+        if let Some(s) = &mut self.search_playlists {
+            first(s, ids, &mut out);
+        }
+        out
+    }
+
     /// Starts a search: the results load from the start and an older search's request goes stale.
-    pub fn start_search(&mut self, query: &str) {
+    /// Albums and playlists are searched too when `kinds` allows; [`Self::pump`] sends the first
+    /// request of each.
+    pub fn start_search(&mut self, query: &str, kinds: SearchKinds) {
         let serial = self.ids.next().0;
+        self.search_albums = kinds.albums.then(|| {
+            let serial = self.ids.next().0;
+            Slot::new(Source::SearchAlbums(query.to_owned()), serial)
+        });
+        self.search_playlists = kinds.playlists.then(|| {
+            let serial = self.ids.next().0;
+            Slot::new(Source::SearchPlaylists(query.to_owned()), serial)
+        });
         self.search = Some(Open {
             id: query.to_owned(),
             name: query.to_owned(),
@@ -881,7 +975,31 @@ impl LibraryModel {
             ListKind::OpenPlaylist => self.open_playlist.as_mut()?.tracks.request(ids),
             ListKind::OpenAlbum => self.open_album.as_mut()?.tracks.request(ids),
             ListKind::Search => self.search.as_mut()?.tracks.request(ids),
+            ListKind::SearchAlbums => self.search_albums.as_mut()?.request(ids),
+            ListKind::SearchPlaylists => self.search_playlists.as_mut()?.request(ids),
             ListKind::Releases(g) => self.open_artist.as_mut()?.groups[group_index(g)].request(ids),
+        }
+    }
+
+    /// The request that loads the next page of `kind` while a track filter is typed (D8): a
+    /// filter can only match what is loaded, so it pages the list to its end. Due on the same
+    /// terms as any page (one in flight, none after a failure, none once the list is complete);
+    /// a blank filter asks for nothing here, and neither does a list [`ListKind::filter_pages`]
+    /// excludes.
+    pub fn next_page_for_filter(&mut self, kind: ListKind, filter: &str) -> Option<Request> {
+        if filter.trim().is_empty() || !kind.filter_pages() {
+            return None;
+        }
+        self.next_page(kind)
+    }
+
+    /// Asks for the next page `filter` wants (see [`Self::next_page_for_filter`]).
+    pub fn request_for_filter(&mut self, kind: ListKind, filter: &str, player: &PlayerHandle) {
+        if self.active.is_none() {
+            return;
+        }
+        if let Some(request) = self.next_page_for_filter(kind, filter) {
+            self.send(player, request);
         }
     }
 
@@ -914,6 +1032,16 @@ impl LibraryModel {
             ListKind::Search => {
                 if let Some(o) = &mut self.search {
                     o.tracks.failed = false;
+                }
+            }
+            ListKind::SearchAlbums => {
+                if let Some(s) = &mut self.search_albums {
+                    s.failed = false;
+                }
+            }
+            ListKind::SearchPlaylists => {
+                if let Some(s) = &mut self.search_playlists {
+                    s.failed = false;
                 }
             }
             ListKind::Releases(g) => {
@@ -990,6 +1118,18 @@ impl LibraryModel {
             .filter(|o| o.tracks.is_pending(request))
         {
             o.tracks.finish(result, tracks_of);
+        } else if let Some(s) = self
+            .search_albums
+            .as_mut()
+            .filter(|s| s.is_pending(request))
+        {
+            s.finish(result, albums_of);
+        } else if let Some(s) = self
+            .search_playlists
+            .as_mut()
+            .filter(|s| s.is_pending(request))
+        {
+            s.finish(result, playlists_of);
         } else if let Some(e) = self
             .open_album
             .as_mut()
@@ -1118,6 +1258,8 @@ mod tests {
                     likes: false,
                     explore: false,
                     save_albums: false,
+                    search_albums: false,
+                    search_playlists: false,
                 },
                 auth_steps: Vec::new(),
             },
@@ -1599,6 +1741,78 @@ mod tests {
         }
     }
 
+    /// The query's offset.
+    fn offset_of(r: &Request) -> u32 {
+        match &r.query {
+            LibraryQuery::Liked { offset } => *offset,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn f8_a_typed_filter_pages_the_list_one_request_at_a_time_to_its_end() {
+        let mut m = ready();
+        // A blank filter asks for nothing (the list's own scrolling does).
+        assert!(m.next_page_for_filter(ListKind::Liked, "").is_none());
+        assert!(m.next_page_for_filter(ListKind::Liked, "   ").is_none());
+        // Typed: the first page, and only one request in flight.
+        let r0 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("first");
+        assert_eq!(offset_of(&r0), 0);
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        // The answer brings the next request, at the offset it named.
+        m.push_page(LibraryAnswer {
+            request: r0.id,
+            result: tracks(vec![track(1), track(2)], Some(2)),
+        });
+        let r1 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("second");
+        assert_eq!(offset_of(&r1), 2);
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        // The filter cleared: nothing more is asked for, the list keeps what it has.
+        assert!(m.next_page_for_filter(ListKind::Liked, "").is_none());
+        // The last page ends it: no further request, however long the filter stays.
+        m.push_page(LibraryAnswer {
+            request: r1.id,
+            result: tracks(vec![track(3)], None),
+        });
+        assert_eq!(m.liked.items().len(), 3);
+        assert!(!m.liked.has_more());
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+    }
+
+    #[test]
+    fn f8_a_failed_page_stops_the_filter_paging_until_a_retry() {
+        let mut m = ready();
+        let r0 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("first");
+        m.push_page(LibraryAnswer {
+            request: r0.id,
+            result: tracks(vec![track(1)], Some(1)),
+        });
+        let r1 = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("second");
+        m.push_page(LibraryAnswer {
+            request: r1.id,
+            result: Err(LibraryError::new(LibErrorKind::Http, "x")),
+        });
+        assert!(m.liked.failed());
+        // No retry loop of its own, frame after frame.
+        for _ in 0..5 {
+            assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_none());
+        }
+        // The user's Retry clears the failure and the filter carries on from where it stopped.
+        m.liked.failed = false;
+        let again = m
+            .next_page_for_filter(ListKind::Liked, "moon")
+            .expect("after retry");
+        assert_eq!(offset_of(&again), 1);
+    }
+
     fn answer(m: &mut LibraryModel, request: RequestId, page: LibraryPage) {
         m.push_page(LibraryAnswer {
             request,
@@ -1874,5 +2088,190 @@ mod tests {
         m.open_explored_album("p:album:7", "x", &[], None);
         m.sync(Some("q"));
         assert!(m.open_artist.is_none() && m.open_album.is_none());
+    }
+
+    fn queries(requests: &[Request]) -> Vec<LibraryQuery> {
+        requests.iter().map(|r| r.query.clone()).collect()
+    }
+
+    #[test]
+    fn a_search_asks_for_every_kind_the_provider_can_search_and_no_other() {
+        let q = || "moon".to_owned();
+        let kinds = |albums, playlists| SearchKinds { albums, playlists };
+        for (k, want) in [
+            (
+                kinds(false, false),
+                vec![LibraryQuery::Search {
+                    query: q(),
+                    offset: 0,
+                }],
+            ),
+            (
+                kinds(true, false),
+                vec![
+                    LibraryQuery::Search {
+                        query: q(),
+                        offset: 0,
+                    },
+                    LibraryQuery::SearchAlbums {
+                        query: q(),
+                        offset: 0,
+                    },
+                ],
+            ),
+            (
+                kinds(false, true),
+                vec![
+                    LibraryQuery::Search {
+                        query: q(),
+                        offset: 0,
+                    },
+                    LibraryQuery::SearchPlaylists {
+                        query: q(),
+                        offset: 0,
+                    },
+                ],
+            ),
+            (
+                kinds(true, true),
+                vec![
+                    LibraryQuery::Search {
+                        query: q(),
+                        offset: 0,
+                    },
+                    LibraryQuery::SearchAlbums {
+                        query: q(),
+                        offset: 0,
+                    },
+                    LibraryQuery::SearchPlaylists {
+                        query: q(),
+                        offset: 0,
+                    },
+                ],
+            ),
+        ] {
+            let mut m = ready();
+            m.start_search("moon", k);
+            assert_eq!(queries(&m.search_requests()), want, "{k:?}");
+            // Each asked once: nothing more is due until an answer comes.
+            assert!(m.search_requests().is_empty(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_answer_goes_to_the_list_of_its_request_and_an_older_search_is_stale() {
+        let mut m = ready();
+        m.start_search(
+            "moon",
+            SearchKinds {
+                albums: true,
+                playlists: true,
+            },
+        );
+        let reqs = m.search_requests();
+        let id_of = |reqs: &[Request], f: fn(&LibraryQuery) -> bool| {
+            reqs.iter().find(|r| f(&r.query)).expect("request").id
+        };
+        let songs = id_of(&reqs, |q| matches!(q, LibraryQuery::Search { .. }));
+        let albums = id_of(&reqs, |q| matches!(q, LibraryQuery::SearchAlbums { .. }));
+        let lists = id_of(&reqs, |q| matches!(q, LibraryQuery::SearchPlaylists { .. }));
+        // The answers come in another order than they were asked.
+        m.push_page(LibraryAnswer {
+            request: lists,
+            result: Ok(LibraryPage::Playlists(PlaylistPage {
+                items: vec![playlist("a"), playlist("b")],
+                skipped: 0,
+                next_offset: Some(10),
+                total: Some(30),
+            })),
+        });
+        m.push_page(LibraryAnswer {
+            request: albums,
+            result: Ok(LibraryPage::Albums(AlbumPage {
+                items: vec![release(1, AlbumKind::Album)],
+                skipped: 0,
+                next_offset: None,
+                total: Some(1),
+            })),
+        });
+        m.push_page(LibraryAnswer {
+            request: songs,
+            result: tracks(vec![track(1), track(2), track(3)], None),
+        });
+        assert_eq!(m.search.as_ref().expect("songs").tracks.items().len(), 3);
+        let a = m.search_albums.as_ref().expect("albums");
+        assert_eq!((a.items().len(), a.has_more()), (1, false));
+        let p = m.search_playlists.as_ref().expect("playlists");
+        assert_eq!(
+            (p.items().len(), p.has_more(), p.total()),
+            (2, true, Some(30))
+        );
+        // The playlists page more: the next request asks from the offset the answer named.
+        let next = m.next_page(ListKind::SearchPlaylists).expect("next page");
+        assert_eq!(
+            next.query,
+            LibraryQuery::SearchPlaylists {
+                query: "moon".into(),
+                offset: 10
+            }
+        );
+        // A failed kind marks only itself.
+        m.push_page(LibraryAnswer {
+            request: next.id,
+            result: Err(LibraryError::new(LibErrorKind::Network, "x")),
+        });
+        assert!(m.search_playlists.as_ref().expect("playlists").failed());
+        assert!(!m.search.as_ref().expect("songs").tracks.failed());
+        assert!(!m.search_albums.as_ref().expect("albums").failed());
+        // A new search drops the old lists: an answer to the old request is stale.
+        let old = m.next_page(ListKind::SearchAlbums);
+        assert!(old.is_none(), "the albums list is complete");
+        m.start_search("sun", SearchKinds::default());
+        assert!(m.search_albums.is_none() && m.search_playlists.is_none());
+        m.push_page(LibraryAnswer {
+            request: albums,
+            result: Ok(LibraryPage::Albums(AlbumPage {
+                items: vec![release(2, AlbumKind::Album)],
+                skipped: 0,
+                next_offset: None,
+                total: None,
+            })),
+        });
+        assert!(m.search_albums.is_none());
+        assert!(m.search.as_ref().expect("songs").tracks.items().is_empty());
+    }
+
+    #[test]
+    fn f8_a_filter_pages_only_the_librarys_own_lists_never_search_results() {
+        let mut m = ready();
+        m.start_search(
+            "moon",
+            SearchKinds {
+                albums: true,
+                playlists: true,
+            },
+        );
+        // Songs of a search with more pages: a typed filter asks for nothing.
+        let first = m.search_requests();
+        let songs = first
+            .iter()
+            .find(|r| matches!(r.query, LibraryQuery::Search { .. }))
+            .expect("the songs request")
+            .id;
+        m.push_page(LibraryAnswer {
+            request: songs,
+            result: tracks(vec![track(1)], Some(10)),
+        });
+        for kind in [
+            ListKind::Search,
+            ListKind::SearchAlbums,
+            ListKind::SearchPlaylists,
+        ] {
+            assert!(m.next_page_for_filter(kind, "moon").is_none(), "{kind:?}");
+        }
+        // Scrolling still loads the next page of the results.
+        assert!(m.next_page(ListKind::Search).is_some());
+        // The library's own lists do.
+        assert!(m.next_page_for_filter(ListKind::Liked, "moon").is_some());
     }
 }

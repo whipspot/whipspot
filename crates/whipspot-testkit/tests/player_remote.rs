@@ -595,3 +595,27 @@ async fn auth_changed_reads_that_providers_status_again() {
         "the other provider is not read"
     );
 }
+
+// D15: the playback stack has nothing loaded in remote mode, so its session being replaced
+// changes nothing the user sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_lost_in_remote_mode_changes_nothing() {
+    let r = rig();
+    take_over(&r).await;
+    remote_plays(&r, "faker:track:1").await;
+    r.h.drain_notices();
+    let before = r.h.state();
+    r.a.emit(UiEvent::SessionLost);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = r.h.state();
+    assert_eq!(s.remote, Some(R));
+    assert_eq!(current_uri(&s), Some("faker:track:1"));
+    assert_eq!(s.play_state, before.play_state);
+    assert!(
+        r.h.drain_notices()
+            .iter()
+            .all(|n| !matches!(n, PlayerNotice::Error(_))),
+        "no notice"
+    );
+    assert!(r.a.calls().is_empty(), "{:?}", r.a.calls());
+}

@@ -27,6 +27,19 @@ pub fn group_extent(band_w: f32, title_w: f32) -> (f32, f32) {
     (left, left + total)
 }
 
+/// The clickable rect of the mark and `title` in `band` (D5): the group's extent with a little
+/// room each side, a few px off the band's top and bottom (the band's own resize and drag strips).
+pub(crate) fn title_rect(ui: &mut Ui<'_>, band: Rect, title: &str) -> Rect {
+    let tw = width(ui.painter(), title, TITLE_SIZE, true);
+    let (left, right) = group_extent(band.w, tw);
+    Rect::new(
+        left - 10.0,
+        band.y + 7.0,
+        right - left + 20.0,
+        band.h - 14.0,
+    )
+}
+
 /// Draws the mark and `title` centred in `band` (the caption band's rect).
 pub(crate) fn draw(ui: &mut Ui<'_>, band: Rect, look: &Look, title: &str) {
     let p = ui.painter();

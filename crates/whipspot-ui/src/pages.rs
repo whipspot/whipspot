@@ -12,6 +12,7 @@ use crate::art::{Art, NoArt, cover};
 use crate::draw::{BoxKind, alpha, disc, glow, knob, page_box, shadow, text, width};
 use crate::history::Route;
 use crate::icons::{Icon, icon, play_filled};
+use crate::library::Slot;
 use crate::link::{self, Face, Place};
 use crate::theme::{Look, PlayButton};
 
@@ -522,6 +523,39 @@ pub fn filter_bar(ui: &mut Ui<'_>, rect: Rect, query: &mut String) -> bool {
         .focused
 }
 
+/// The note beside the filter while a typed `filter` still waits for pages of `slot` (D8):
+/// "Searching 150 of 400 songs…" (the size when the provider told it). `None` when the filter is
+/// blank, the list is complete, or its last page failed (the table's own Retry says so).
+pub fn filter_note<T>(filter: &str, slot: &Slot<T>) -> Option<String> {
+    if filter.trim().is_empty() || !slot.has_more() || slot.failed() {
+        return None;
+    }
+    let n = slot.items().len();
+    Some(match slot.total() {
+        Some(total) if total as usize >= n => format!("Searching {n} of {total} songs\u{2026}"),
+        _ => format!("Searching {n} songs\u{2026}"),
+    })
+}
+
+/// Draws [`filter_note`]'s `note` to the right of the filter bar `bar`, as far as `right`.
+pub fn draw_filter_note(ui: &mut Ui<'_>, bar: Rect, right: f32, k: &Look, note: &str) {
+    let x = bar.right() + 14.0;
+    let max_w = right - x;
+    if max_w < 60.0 {
+        return;
+    }
+    text(
+        ui.painter(),
+        note,
+        13.0,
+        k.ink.muted,
+        false,
+        x,
+        bar.y + (bar.h - 17.0) / 2.0,
+        max_w,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,6 +580,46 @@ mod tests {
             track("Paper Moons", "Sun Dial Youth", "Atlas", 250_000),
             track("Atlas", "Velmora", "Atlas", 180_000),
         ]
+    }
+
+    #[test]
+    fn f8_the_filter_note_counts_loaded_songs_while_pages_are_coming() {
+        let some = |n: usize, next: Option<u32>, failed: bool| {
+            let mut s = Slot::fixed(
+                (0..n).map(|i| track(&i.to_string(), "a", "b", 1)).collect(),
+                1,
+            );
+            s.set_paging(next, Some(400), failed);
+            s
+        };
+        let s = some(150, Some(150), false);
+        assert_eq!(
+            filter_note("moon", &s).as_deref(),
+            Some("Searching 150 of 400 songs\u{2026}")
+        );
+        // Blank filter, complete list, failed page: no note.
+        assert_eq!(filter_note("  ", &s), None);
+        assert_eq!(filter_note("moon", &some(400, None, false)), None);
+        assert_eq!(filter_note("moon", &some(150, Some(150), true)), None);
+    }
+
+    #[test]
+    fn f8_a_match_on_a_page_that_lands_later_appears_once_it_lands() {
+        let mut cache = FilterCache::default();
+        let route = Route::Liked;
+        let mut items: Vec<Track> = (0..100)
+            .map(|i| track(&format!("song {i}"), "a", "b", 1))
+            .collect();
+        assert!(cache.get(&route, "needle", 7, &items).is_empty());
+        let runs = cache.runs;
+        // Same list, same text, no new rows: the cache holds.
+        assert!(cache.get(&route, "needle", 7, &items).is_empty());
+        assert_eq!(cache.runs, runs);
+        // The third page lands with the match in it: the same serial, more rows.
+        items.extend((100..200).map(|i| track(&format!("song {i}"), "a", "b", 1)));
+        items.push(track("a needle in the haystack", "a", "b", 1));
+        assert_eq!(cache.get(&route, "needle", 7, &items), &[200]);
+        assert_eq!(cache.runs, runs + 1);
     }
 
     #[test]
