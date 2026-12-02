@@ -102,6 +102,60 @@ const DEADLINE_SLACK: Duration = Duration::from_millis(2);
 /// not saved (MD90).
 const MINIMISED_MARK: i32 = -32000;
 
+/// What one frame of the first window says to save.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sample {
+    /// The logical size, when the window is not maximised (a maximised window's size is the
+    /// screen's).
+    size: Option<(f64, f64)>,
+    /// The top-left corner, physical px, when the window is not maximised or minimised and the OS
+    /// reported a real place.
+    position: Option<(i32, i32)>,
+    maximized: bool,
+}
+
+/// What the first window's last frames say to save. Frozen when the app quits: a window the quit
+/// hides may report a zero size or a place it was never at, and that must not be saved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Remembered {
+    size: Option<(f64, f64)>,
+    maximized: bool,
+    position: Option<(i32, i32)>,
+    frozen: bool,
+}
+
+impl Remembered {
+    /// Seeded from the opening spec (`(size, maximized)`): a window opened maximised and never
+    /// restored reports that size.
+    fn new(spec: Option<((f64, f64), bool)>) -> Self {
+        Remembered {
+            size: spec.map(|(size, _)| size),
+            maximized: spec.is_some_and(|(_, maximized)| maximized),
+            position: None,
+            frozen: false,
+        }
+    }
+
+    /// Takes one frame's reading; the last real size and place stay when it has none.
+    fn note(&mut self, s: Sample) {
+        if self.frozen {
+            return;
+        }
+        if s.size.is_some() {
+            self.size = s.size;
+        }
+        if s.position.is_some() {
+            self.position = s.position;
+        }
+        self.maximized = s.maximized;
+    }
+
+    /// Nothing reported from now on is kept.
+    fn freeze(&mut self) {
+        self.frozen = true;
+    }
+}
+
 /// A surface for `window`. The first one also makes the device, on that surface so the device is
 /// compatible with it; later windows make theirs on the device's own instance.
 fn make_surface(
@@ -480,9 +534,11 @@ struct App<'p, 'a> {
     shared: Option<Shared>,
     start: Instant,
     frames: u64,
-    first_size: Option<(f64, f64)>,
-    first_maximized: bool,
-    first_position: Option<(i32, i32)>,
+    /// What the first window's frames say to save (frozen once the app quits).
+    first: Remembered,
+    /// The app is quitting: every window is hidden or about to be, and nothing they report from
+    /// now on is saved.
+    quitting: bool,
     error: Option<String>,
     /// The last `SetShown` value sent to the player (starts true: nothing is sent at start-up
     /// while visible).
@@ -555,9 +611,8 @@ pub fn run<'a>(
         start: Instant::now(),
         frames: 0,
         // Seeded from the spec: a window opened maximised and never restored reports that size.
-        first_size: first_spec.map(|(size, _)| size),
-        first_maximized: first_spec.is_some_and(|(_, maximized)| maximized),
-        first_position: None,
+        first: Remembered::new(first_spec),
+        quitting: false,
         error: None,
         shown_sent: true,
         set_ready: false,
@@ -579,9 +634,9 @@ pub fn run<'a>(
     result.map_err(|e| anyhow!("event loop: {e}"))?;
     Ok(HostReport {
         frames: app.frames,
-        size: app.first_size,
-        maximized: app.first_maximized,
-        position: app.first_position,
+        size: app.first.size,
+        maximized: app.first.maximized,
+        position: app.first.position,
     })
 }
 
@@ -600,7 +655,39 @@ impl<'p, 'a> App<'p, 'a> {
     /// Stops the loop with `message` as the run's error.
     fn fail(&mut self, event_loop: &ActiveEventLoop, message: String) {
         self.error.get_or_insert(message);
+        self.quit(event_loop);
+    }
+
+    /// Ends the loop with no window on screen (D14): what the run saves is read first (the first
+    /// window's last frame, the skin panels' places), then every window hides, then the loop
+    /// exits. The shutdown after the loop (settings, the Connect device, the runtime) takes the
+    /// time it takes, but the user is not left looking at a window that no longer answers.
+    /// Every way the loop ends goes through here.
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.quitting {
+            self.quitting = true;
+            self.first.freeze();
+            self.keep_skin_report();
+            for win in self.wins.values_mut() {
+                win.hidden = true;
+                win.flow = ControlFlow::Wait;
+                win.window.set_visible(false);
+            }
+            if let Some(tray) = &mut self.tray {
+                tray.hide_now();
+            }
+        }
         event_loop.exit();
+    }
+
+    /// Keeps what to save of the skin's panels while their windows still exist and are where the
+    /// user left them.
+    fn keep_skin_report(&mut self) {
+        if let (Some(skin), Some(set)) = (self.skin.as_deref_mut(), self.set.as_mut())
+            && skin.plan().map(|p| p.generation) == Some(set.generation)
+        {
+            skin.keep_report(&HostPanelWindows::new(set));
+        }
     }
 
     /// Asks every window that is shown and not minimised to redraw (a minimised one redraws on
@@ -868,20 +955,25 @@ impl<'p, 'a> App<'p, 'a> {
         }
         if self.order.first() == Some(&id) {
             // A maximised window's size is the screen's: keep the last restored one.
-            if !maximized {
+            let size = (!maximized).then(|| {
                 let logical = win.window.inner_size().to_logical::<f64>(scale);
-                self.first_size = Some((logical.width, logical.height));
-            }
+                (logical.width, logical.height)
+            });
             // Windows reports -32000 for a minimised window: that is not a place to save (MD90).
-            if !maximized
-                && !win.minimized()
-                && let Ok(at) = win.window.outer_position()
-                && at.x > MINIMISED_MARK
-                && at.y > MINIMISED_MARK
-            {
-                self.first_position = Some((at.x, at.y));
-            }
-            self.first_maximized = maximized;
+            let position = if !maximized && !win.minimized() {
+                win.window
+                    .outer_position()
+                    .ok()
+                    .map(|at| (at.x, at.y))
+                    .filter(|&(x, y)| x > MINIMISED_MARK && y > MINIMISED_MARK)
+            } else {
+                None
+            };
+            self.first.note(Sample {
+                size,
+                position,
+                maximized,
+            });
         }
         self.frames += 1;
         if self.frames == 1
@@ -933,7 +1025,7 @@ impl<'p, 'a> App<'p, 'a> {
     /// Panel windows have their own path ([`App::panel_close`]).
     fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         if self.order.first() == Some(&id) {
-            event_loop.exit();
+            self.quit(event_loop);
             return;
         }
         if self.wins.get(&id).is_some_and(|w| w.slot.panel().is_some()) {
@@ -955,7 +1047,7 @@ impl<'p, 'a> App<'p, 'a> {
             .as_deref_mut()
             .is_some_and(|s| s.close_requested(i))
         {
-            event_loop.exit();
+            self.quit(event_loop);
         }
     }
 
@@ -1060,7 +1152,7 @@ impl<'p, 'a> App<'p, 'a> {
             return;
         };
         if skin.take_quit() {
-            event_loop.exit();
+            self.quit(event_loop);
             return;
         }
         match skin.take_change() {
@@ -1298,7 +1390,7 @@ impl<'p, 'a> App<'p, 'a> {
     fn tray_request(&mut self, event_loop: &ActiveEventLoop) {
         match self.tray.as_mut().and_then(TrayControl::take_request) {
             Some(TrayRequest::Show) => self.show_app(),
-            Some(TrayRequest::Quit) => event_loop.exit(),
+            Some(TrayRequest::Quit) => self.quit(event_loop),
             None => {}
         }
     }
@@ -1335,11 +1427,11 @@ impl<'p, 'a> App<'p, 'a> {
     fn smoke_phase_done(&mut self, event_loop: &ActiveEventLoop, native_visible: bool) {
         if self.opts.panel_check.is_some() && !self.panel_checked {
             self.error.get_or_insert(PANEL_CHECK_DID_NOT_RUN.to_owned());
-            event_loop.exit();
+            self.quit(event_loop);
             return;
         }
         if !self.opts.switch_back || self.opts.panel_check.is_none() {
-            event_loop.exit();
+            self.quit(event_loop);
             return;
         }
         let Some(library) = self.skin.as_deref().map(|s| s.library().clone()) else {
@@ -1370,7 +1462,7 @@ impl<'p, 'a> App<'p, 'a> {
                 if !native_visible {
                     return self.fail(event_loop, SMOKE_NATIVE_HIDDEN.to_owned());
                 }
-                event_loop.exit();
+                self.quit(event_loop);
             }
         }
     }
@@ -1459,7 +1551,7 @@ impl<'p, 'a> ApplicationHandler<HostEvent> for App<'p, 'a> {
                 // settings are saved and everything is released before the installer swaps the
                 // version.
                 if self.player.state().update == UpdateStatus::Restarting {
-                    event_loop.exit();
+                    self.quit(event_loop);
                 }
             }
             HostEvent::Tray(click) => {
@@ -1660,10 +1752,9 @@ impl<'p, 'a> ApplicationHandler<HostEvent> for App<'p, 'a> {
         // The tray's window and icon go first, on this thread.
         self.tray = None;
         // What to save is read while the panel windows still exist; then they close in order.
-        if let (Some(skin), Some(set)) = (self.skin.as_deref_mut(), self.set.as_mut())
-            && skin.plan().map(|p| p.generation) == Some(set.generation)
-        {
-            skin.keep_report(&HostPanelWindows::new(set));
+        // A quit has read it already, before it hid them.
+        if !self.quitting {
+            self.keep_skin_report();
         }
         self.close_set();
     }
@@ -1685,6 +1776,65 @@ fn trace_button(button: winit::event::MouseButton) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use super::{Remembered, Sample};
+
+    /// D14: what the first window's last real frame said is what is saved; a window that
+    /// the quit hides may report a zero size or a minimised place, and none of it counts.
+    #[test]
+    fn a_quit_freezes_what_the_first_window_reported() {
+        let mut r = Remembered::new(Some(((1100.0, 700.0), false)));
+        r.note(Sample {
+            size: Some((1200.0, 760.0)),
+            position: Some((40, 60)),
+            maximized: false,
+        });
+        assert_eq!(r.size, Some((1200.0, 760.0)));
+        assert_eq!(r.position, Some((40, 60)));
+        r.freeze();
+        // What a hidden window may report: nothing real, or a maximised screen.
+        r.note(Sample {
+            size: Some((0.0, 0.0)),
+            position: Some((-32000, -32000)),
+            maximized: true,
+        });
+        r.note(Sample {
+            size: None,
+            position: None,
+            maximized: true,
+        });
+        assert_eq!(r.size, Some((1200.0, 760.0)));
+        assert_eq!(r.position, Some((40, 60)));
+        assert!(
+            !r.maximized,
+            "the last frame before the quit said not maximised"
+        );
+    }
+
+    #[test]
+    fn before_a_quit_the_last_real_size_and_place_stay_while_maximised_or_unreported() {
+        // Opened maximised: the opening size is what a restore would give.
+        let mut r = Remembered::new(Some(((1100.0, 700.0), true)));
+        assert_eq!(
+            (r.size, r.position, r.maximized),
+            (Some((1100.0, 700.0)), None, true)
+        );
+        r.note(Sample {
+            size: Some((1000.0, 650.0)),
+            position: Some((10, 20)),
+            maximized: false,
+        });
+        // Maximised: no size, no place: the restored ones stay, the flag follows.
+        r.note(Sample {
+            size: None,
+            position: None,
+            maximized: true,
+        });
+        assert_eq!(r.size, Some((1000.0, 650.0)));
+        assert_eq!(r.position, Some((10, 20)));
+        assert!(r.maximized);
+        assert_eq!(Remembered::new(None).size, None);
+    }
+
     use super::*;
 
     fn vis() -> WinVis {
