@@ -306,9 +306,26 @@ impl Browse {
     }
 
     /// Whether a right-click menu of the sheet is open: it holds the idle view off like a focused
-    /// text field does.
+    /// text field does. A menu counts only while the page that opened it is on show: a page change
+    /// outside the sheet's frame (the mouse's Back button, a shortcut) leaves it set until the
+    /// next frame clears it, and it must not hold the idle view or the title toggle off meanwhile.
     pub(crate) fn context_menu_open(&self) -> bool {
-        self.menu.is_some() || self.queue.menu_open()
+        let route = self.history.current();
+        self.menu.as_ref().is_some_and(|m| m.route == *route)
+            || (self.queue.menu_open() && *route == Route::Queue)
+    }
+
+    /// What the pages not on show give up when the sheet draws: the account page its login
+    /// state, the queue page its row menu (it closes with its page, as the sheet's own menu does,
+    /// so it neither holds the idle view off nor reappears on return).
+    fn leave_hidden_pages(&mut self) {
+        let route = self.history.current();
+        if *route != Route::Account {
+            self.account.leave();
+        }
+        if *route != Route::Queue {
+            self.queue.close_menu();
+        }
     }
 
     /// Opens the menu of the track that plays now (the media control's cover or title was
@@ -422,10 +439,8 @@ impl Browse {
         let now = ui.time();
         let (arrived, drawn_at) = self.begin_scroll(now);
 
+        self.leave_hidden_pages();
         let route = self.history.current().clone();
-        if route != Route::Account {
-            self.account.leave();
-        }
         let body = Rect::new(rect.x, rect.y + 72.0, rect.w, (rect.h - 72.0).max(0.0));
         let c = grid::content_rect(rect);
         // The page area of the panes that need no library: the content card with its heading slot.
@@ -2042,6 +2057,57 @@ fn slot_of(library: &LibraryModel, kind: ListKind) -> Option<&Slot<Track>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_left_open_by_a_page_change_does_not_count_as_open() {
+        let mut sheet = Browse::new(Tab::Home);
+        sheet.navigate(Route::Queue);
+        sheet.queue.force_menu();
+        assert!(sheet.context_menu_open());
+        // The mouse's Back button or a shortcut changes the page before the sheet draws.
+        sheet.navigate(Route::Albums);
+        assert!(!sheet.context_menu_open(), "the queue's menu off its page");
+        // The sheet's own menu: open on one page, the page changes.
+        sheet.queue.close_menu();
+        sheet.menu = Some(OpenMenu {
+            at: (1.0, 2.0),
+            route: Route::Albums,
+            what: MenuFor::Track {
+                track: Track {
+                    uri: "p:track:1".into(),
+                    name: "t".into(),
+                    artist: "a".into(),
+                    album: "b".into(),
+                    duration_ms: 1000,
+                    images: vec![],
+                    year: None,
+                    album_ref: None,
+                    artists: vec![],
+                },
+                play: None,
+            },
+            offer: Offer::default(),
+        });
+        assert!(sheet.context_menu_open());
+        assert!(sheet.back());
+        assert!(!sheet.context_menu_open(), "the sheet's menu off its page");
+    }
+
+    #[test]
+    fn a_sheet_frame_off_the_queue_page_closes_the_queue_menu() {
+        let mut sheet = Browse::new(Tab::Home);
+        sheet.navigate(Route::Queue);
+        sheet.queue.force_menu();
+        sheet.navigate(Route::Albums);
+        assert!(sheet.queue.menu_open());
+        sheet.leave_hidden_pages();
+        assert!(
+            !sheet.queue.menu_open(),
+            "closed, so it does not reappear on return"
+        );
+        sheet.navigate(Route::Queue);
+        assert!(!sheet.context_menu_open());
+    }
 
     #[test]
     fn escape_is_the_tours_only_on_pages_without_menus_dropdowns_or_drags() {

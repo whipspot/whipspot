@@ -358,6 +358,21 @@ impl QueuePane {
         self.menu.is_some()
     }
 
+    /// Closes the row menu (its page is no longer on show).
+    pub(crate) fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    /// Opens a row menu on an empty queue, as a right-click would (tests).
+    #[cfg(test)]
+    pub(crate) fn force_menu(&mut self) {
+        self.menu = Some(RowMenu {
+            index: 0,
+            at: (1.0, 2.0),
+            items: Arc::new(Vec::new()),
+        });
+    }
+
     /// The row menu, while one is open: the row's moves and its removal, then (D11) what any
     /// track's menu offers after Play and Add to queue: the like entry and the go-to entries. A
     /// "Go to" pick comes back for the sheet to open.
