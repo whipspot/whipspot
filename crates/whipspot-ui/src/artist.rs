@@ -88,6 +88,10 @@ pub(crate) struct ArtistOut {
     /// The release tile (its index in the selected group's list) to open or play.
     pub open: Option<usize>,
     pub play_release: Option<usize>,
+    /// A secondary click landed on this release tile (its index in the selected group's list).
+    pub release_menu: Option<usize>,
+    /// A secondary click landed on this Popular row (its index in the shown rows).
+    pub popular_menu: Option<usize>,
     /// The next page of the selected group is due.
     pub more: bool,
     /// The Retry of a failed header or group.
@@ -296,6 +300,7 @@ impl ArtistView {
                 if let Some(pos) = result.play {
                     play_visible(player, &open.shown, &visible, pos);
                 }
+                out.popular_menu = result.menu;
                 ui.painter().on(LayerId::Popup);
             }
 
@@ -331,6 +336,9 @@ impl ArtistView {
                 }
                 page_box(BoxKind::Control, Rect::new(x, ty, w, w));
                 let o = grid::card(ui, k, "artist-releases", i, (x, ty, w), spec, covers);
+                if o.menu {
+                    out.release_menu = Some(i);
+                }
                 if o.play {
                     out.play_release = Some(i);
                 } else if o.open {
@@ -396,6 +404,8 @@ pub(crate) struct AlbumOut {
     /// The "More by" tile (its index in [`more_by`]) to open or to play.
     pub open: Option<usize>,
     pub play_release: Option<usize>,
+    /// A secondary click landed on this "More by" tile.
+    pub more_menu: Option<usize>,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
     pub scrolled: Option<(f64, f64, f64)>,
 }
@@ -605,6 +615,9 @@ pub(crate) fn album_page(
                 }
                 page_box(BoxKind::Control, Rect::new(x, tiles_y, w, w));
                 let o = grid::card(ui, k, "album-more", i, (x, tiles_y, w), spec, covers);
+                if o.menu {
+                    out.more_menu = Some(i);
+                }
                 if o.play {
                     out.play_release = Some(i);
                 } else if o.open {

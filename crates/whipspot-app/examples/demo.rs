@@ -146,8 +146,8 @@ use whipspot_ui::skin::{
 use whipspot_ui::theme::ThemeId;
 use whipspot_ui::tray::{TrayMenu, icon_rgba};
 use whipspot_ui::{
-    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, Mode, NativeUi, QueueDrag, Route,
-    SearchKind, Tab, UiPrefs,
+    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, MenuDemo, Mode, NativeUi, QueueDrag,
+    Route, SearchKind, Tab, UiPrefs,
 };
 
 const SMOKE_FRAMES: u32 = 60;
@@ -598,6 +598,8 @@ struct Shot {
     search_kinds: bool,
     /// The Search page's chip on show.
     search_kind: Option<SearchKind>,
+    /// A right-click menu held open.
+    menu: Option<MenuDemo>,
     size: (u32, u32),
     scale: f32,
 }
@@ -637,6 +639,7 @@ impl Shot {
             update: UpdateDemo::None,
             search_kinds: false,
             search_kind: None,
+            menu: None,
             size: DUMP_SIZE,
             scale: 1.0,
         }
@@ -792,6 +795,16 @@ fn shots() -> Vec<Shot> {
         // The search field's clear button shows while it has text ("a" in the Search shots).
         Shot::new("a-search@1x", ThemeId::A, Route::Search),
         Shot::new("b-search@1x", ThemeId::B, Route::Search),
+        // The right-click menus (D11), held open: a track row's (the Liked list) and an album
+        // card's (the Albums grid).
+        Shot {
+            menu: Some(MenuDemo::Track),
+            ..Shot::new("c-track-menu@1x", c, Route::Liked)
+        },
+        Shot {
+            menu: Some(MenuDemo::Card),
+            ..Shot::new("c-card-menu@1x", c, Route::Albums)
+        },
         // The Search page's chips (D10): the demo provider also searches albums and playlists.
         Shot {
             search_kinds: true,
@@ -1224,6 +1237,7 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
         tour: shot.tour,
         group: shot.group,
         search_kind: shot.search_kind,
+        menu: shot.menu,
     };
     let mut script = script_for(shot, &handle, force)?;
     script

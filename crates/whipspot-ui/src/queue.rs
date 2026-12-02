@@ -17,9 +17,9 @@ use lune_ui::scene::LayerId;
 use lune_ui::ui::{Sense, Ui};
 use lune_ui::widgets::menu::{MenuItem, MenuRow};
 use whipspot_core::player::{PlayerAction, PlayerHandle, PlayerState, RepeatMode};
-use whipspot_core::provider::Track;
+use whipspot_core::provider::{EntityRef, Track};
 
-use crate::browse::{Feed, Show};
+use crate::browse::{self, Feed, Show};
 use crate::draw::{disc, led, text, text_c, width};
 use crate::grid::{self, Covers};
 use crate::history::Route;
@@ -27,6 +27,7 @@ use crate::icons::{Icon, icon};
 use crate::layout;
 use crate::library::Slot;
 use crate::likes::LikeBook;
+use crate::menus;
 use crate::pages::{self, FilterCache};
 use crate::theme::{Glyphs, Indicator, Look};
 use crate::tracks::{Edit, Form, TrackTable, play_from, slot_at};
@@ -58,10 +59,12 @@ pub struct QueueDrag {
 }
 
 /// What the pane reports of a frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct QueueOut {
     /// The filter bar had keyboard focus.
     pub(crate) filter_focused: bool,
+    /// A "Go to" entry of the row menu was picked: the artist or album page to open.
+    pub(crate) open: Option<EntityRef>,
 }
 
 /// The index row `from` takes when it is dropped in `slot` (the line above list index `slot`,
@@ -343,61 +346,115 @@ impl QueuePane {
                 items: Arc::clone(items),
             });
         }
-        self.row_menu(ui, items, player, now, (n, filtered));
-        QueueOut { filter_focused }
+        let open = self.row_menu(ui, items, (player, now), (n, filtered), (likes, on));
+        QueueOut {
+            filter_focused,
+            open,
+        }
     }
 
-    /// The row menu, while one is open.
+    /// The row menu, while one is open: the row's moves and its removal, then (D11) what any
+    /// track's menu offers after Play and Add to queue: the like entry and the go-to entries. A
+    /// "Go to" pick comes back for the sheet to open.
     fn row_menu(
         &mut self,
         ui: &mut Ui<'_>,
         items: &Arc<Vec<Track>>,
-        player: &PlayerHandle,
-        now: Duration,
+        (player, now): (&PlayerHandle, Duration),
         (len, filtered): (usize, bool),
-    ) {
-        let Some(m) = self.menu.as_ref() else {
-            return;
-        };
+        (likes, on): (&mut LikeBook, &Show<'_>),
+    ) -> Option<EntityRef> {
+        let m = self.menu.as_ref()?;
         if !Arc::ptr_eq(&m.items, items) {
             self.menu = None;
-            return;
+            return None;
         }
         let (from, at) = (m.index, m.at);
         let target = |mv| (!filtered).then(|| menu_move(from, mv, len)).flatten();
-        let moves = [Move::Up, Move::Down, Move::Top, Move::Bottom];
-        let names = ["Move up", "Move down", "Move to top", "Move to bottom"];
-        let mut rows: Vec<MenuRow<'_>> = moves
-            .iter()
-            .zip(names)
-            .map(|(&mv, text)| {
-                MenuRow::Entry(MenuItem {
-                    text,
-                    disabled: target(mv).is_none(),
-                    ..MenuItem::default()
-                })
+        let moves = MOVES;
+        let rows = queue_rows(&target);
+        // The track's own groups after the queue's (the five entries above stay first).
+        let own = QUEUE_ROWS;
+        debug_assert_eq!(rows.len(), own);
+        let offer = menus::Offer {
+            likes: on.hearts == Some(true),
+            save_albums: false,
+        };
+        let providers = &on.state.providers;
+        let groups = items.get(from).map_or_else(Vec::new, |t| {
+            menus::current_menu(t, likes.state(&t.uri), offer, &|r| {
+                browse::can_open_ref(r, providers)
             })
+        });
+        let texts: Vec<String> = menus::flat(&groups)
+            .iter()
+            .map(|i| i.label.clone())
             .collect();
-        rows.push(MenuRow::Separator);
-        rows.push(MenuRow::Entry(MenuItem {
-            text: "Remove from queue",
-            danger: true,
-            ..MenuItem::default()
-        }));
+        let (extra, at_item) = menus::rows(&groups, &texts);
+        let rows = with_extra(rows, extra);
         let r = ui.menu("queue-row-menu", &rows, at);
+        let mut go = None;
         if let Some(i) = r.picked {
-            let action = match i {
-                0..=3 => target(moves[i]).map(|to| PlayerAction::MoveInQueue { from, to }),
-                _ => Some(PlayerAction::RemoveFromQueue { index: from }),
-            };
-            if let Some(action) = action {
-                send(&mut self.flight, items, now, player, action);
+            if i < own {
+                let action = match i {
+                    0..=3 => target(moves[i]).map(|to| PlayerAction::MoveInQueue { from, to }),
+                    _ => Some(PlayerAction::RemoveFromQueue { index: from }),
+                };
+                if let Some(action) = action {
+                    send(&mut self.flight, items, now, player, action);
+                }
+            } else if let Some(Some(n)) = at_item.get(i - own - 1) {
+                match menus::resolve(&menus::flat(&groups)[*n].entry, false) {
+                    menus::Do::Like(uri) => likes.click(&uri, true, player),
+                    menus::Do::Go(r) => go = Some(r),
+                    _ => {}
+                }
             }
             self.menu = None;
         } else if r.dismissed {
             self.menu = None;
         }
+        go
     }
+}
+
+/// The moves of the row menu, in the order of its first four rows.
+const MOVES: [Move; 4] = [Move::Up, Move::Down, Move::Top, Move::Bottom];
+
+/// The row menu's own rows: the four moves (disabled where `target` has none), a separator and
+/// Remove from queue: [`QUEUE_ROWS`] rows, the five entries first in the menu.
+fn queue_rows(target: &dyn Fn(Move) -> Option<usize>) -> Vec<MenuRow<'static>> {
+    let names = ["Move up", "Move down", "Move to top", "Move to bottom"];
+    let mut rows: Vec<MenuRow<'static>> = MOVES
+        .iter()
+        .zip(names)
+        .map(|(&mv, text)| {
+            MenuRow::Entry(MenuItem {
+                text,
+                disabled: target(mv).is_none(),
+                ..MenuItem::default()
+            })
+        })
+        .collect();
+    rows.push(MenuRow::Separator);
+    rows.push(MenuRow::Entry(MenuItem {
+        text: "Remove from queue",
+        danger: true,
+        ..MenuItem::default()
+    }));
+    rows
+}
+
+/// How many rows [`queue_rows`] makes.
+const QUEUE_ROWS: usize = 6;
+
+/// `rows` followed, after a separator, by `extra` (nothing is added when `extra` is empty).
+fn with_extra<'a>(mut rows: Vec<MenuRow<'a>>, extra: Vec<MenuRow<'a>>) -> Vec<MenuRow<'a>> {
+    if !extra.is_empty() {
+        rows.push(MenuRow::Separator);
+        rows.extend(extra);
+    }
+    rows
 }
 
 /// Follows a grip press: it becomes a drag when the pointer leaves the press point, and a
@@ -646,6 +703,61 @@ mod tests {
         assert_eq!(menu_move(0, Move::Top, 5), None, "already on top");
         assert_eq!(menu_move(4, Move::Bottom, 5), None, "already last");
         assert_eq!(menu_move(0, Move::Bottom, 0), None, "an empty queue");
+    }
+
+    #[test]
+    fn the_queue_menu_keeps_its_five_entries_first_and_the_track_groups_follow() {
+        let rows = queue_rows(&|mv| menu_move(0, mv, 3));
+        assert_eq!(rows.len(), QUEUE_ROWS);
+        let texts: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MenuRow::Entry(e) => Some(e.text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Move up",
+                "Move down",
+                "Move to top",
+                "Move to bottom",
+                "Remove from queue"
+            ]
+        );
+        assert!(matches!(rows[4], MenuRow::Separator));
+        // The first row can go neither up nor to the top; the last entry is the danger one.
+        let flags: Vec<bool> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MenuRow::Entry(e) => Some(e.disabled),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, [true, false, true, false, false]);
+        assert!(matches!(&rows[5], MenuRow::Entry(e) if e.danger));
+        // The track's like and go-to rows come after a separator, never before.
+        let extra = vec![
+            MenuRow::Entry(MenuItem {
+                text: "Add to Liked",
+                ..MenuItem::default()
+            }),
+            MenuRow::Entry(MenuItem {
+                text: "Go to artist",
+                ..MenuItem::default()
+            }),
+        ];
+        let all = with_extra(queue_rows(&|mv| menu_move(0, mv, 3)), extra);
+        assert_eq!(all.len(), QUEUE_ROWS + 1 + 2);
+        assert!(matches!(all[QUEUE_ROWS], MenuRow::Separator));
+        assert!(matches!(&all[QUEUE_ROWS + 1], MenuRow::Entry(e) if e.text == "Add to Liked"));
+        let none = with_extra(queue_rows(&|_| None), Vec::new());
+        assert_eq!(
+            none.len(),
+            QUEUE_ROWS,
+            "no extra rows, no trailing separator"
+        );
     }
 
     fn button(pressed: bool, button: PointerButton) -> Event {

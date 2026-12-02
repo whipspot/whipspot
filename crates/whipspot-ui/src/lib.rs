@@ -27,6 +27,7 @@ mod likes;
 mod link;
 mod lyrics;
 mod media;
+mod menus;
 mod notices;
 mod now_playing;
 pub mod output;
@@ -194,6 +195,18 @@ pub struct Force {
     pub group: Option<whipspot_core::provider::ReleaseGroup>,
     /// The Search page's selected chip, whatever was clicked.
     pub search_kind: Option<SearchKind>,
+    /// A right-click menu held open (D11): on the third row of the Liked list, or on the second
+    /// card of the Albums grid.
+    pub menu: Option<MenuDemo>,
+}
+
+/// The right-click menu a dump holds open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuDemo {
+    /// A track row's menu.
+    Track,
+    /// An album card's menu.
+    Card,
 }
 
 /// How much of a music service's streaming bitrate the user allows (MD88). The view shows the
@@ -703,7 +716,8 @@ impl NativeUi {
     fn activity(&mut self, ui: &Ui<'_>, layout: &Layout, has_current: bool) -> Activity {
         let mut a = Activity {
             has_current,
-            text_focus: self.browse.text_focused(),
+            // An open right-click menu holds the idle view off like a focused field does.
+            text_focus: self.browse.text_focused() || self.browse.context_menu_open(),
             input: std::mem::take(&mut self.wake),
             auto_hide: self.tour.auto_hide(self.auto_hide),
             ..Activity::default()
@@ -1032,6 +1046,9 @@ impl NativeUi {
             if out.open_queue {
                 self.browse.navigate(Route::Queue);
                 self.wake = true;
+            }
+            if let Some(at) = out.track_menu {
+                self.browse.open_current_menu(&state, at);
             }
             anchors.pill = out.pill_rect;
             anchors.queue = out.queue_rect;

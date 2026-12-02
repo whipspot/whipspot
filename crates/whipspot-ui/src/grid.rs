@@ -35,7 +35,7 @@ pub const MAX_COLS: usize = 8;
 pub const TEXT_H: f32 = 70.0;
 /// The page title's size and the cards' distance below the header.
 const TITLE_SIZE: f32 = 34.0;
-const CARDS_TOP: f32 = 72.0;
+pub const CARDS_TOP: f32 = 72.0;
 /// Home's section header size and the cards' distance below it.
 const SECTION_SIZE: f32 = 22.0;
 const SECTION_CARDS_TOP: f32 = 40.0;
@@ -126,6 +126,8 @@ pub struct CardSpec {
 pub struct CardOut {
     pub open: bool,
     pub play: bool,
+    /// A secondary click landed on the card.
+    pub menu: bool,
 }
 
 /// What a page reported: the card to open or to play, and that the next page is due.
@@ -134,6 +136,8 @@ pub struct PageOut {
     pub open: Option<usize>,
     pub play: Option<usize>,
     pub near_end: bool,
+    /// A secondary click landed on this card.
+    pub menu: Option<usize>,
     /// The Retry button of a failed list was pressed.
     pub retry: bool,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
@@ -241,10 +245,12 @@ pub fn card(
     ui.painter().on(LayerId::Popup);
     let resp = ui.interact(ui.id(("card", scope, i)), tile, Sense::CLICK_FOCUS);
     let hover = resp.hovered || ui.pointer_in(tile);
+    out.menu = resp.secondary_clicked;
     if hover {
         let disc_r = Rect::new(pc.0 - 23.0, pc.1 - 23.0, 46.0, 46.0);
         let play = ui.interact(ui.id(("card-play", scope, i)), disc_r, Sense::CLICK);
         out.play = play.clicked;
+        out.menu |= play.secondary_clicked;
         out.open = resp.clicked && !play.clicked;
         ui.set_cursor(CursorIcon::Pointer);
     } else {
@@ -468,6 +474,9 @@ pub fn collection_with(
             } else if o.open {
                 out.open = Some(i);
             }
+            if o.menu {
+                out.menu = Some(i);
+            }
         }
         let tail = y0 + rows as f32 * pitch;
         match status {
@@ -524,6 +533,8 @@ pub struct HomeOut {
     pub header: Option<Tab>,
     pub open: Option<(usize, usize)>,
     pub play: Option<(usize, usize)>,
+    /// A secondary click landed on this card.
+    pub menu: Option<(usize, usize)>,
     pub retry: Option<usize>,
     /// The page's scroll area: offset, extent and viewport heights (scroll memory, MD202).
     pub scrolled: Option<(f64, f64, f64)>,
@@ -685,6 +696,9 @@ pub fn home(
                     out.play = Some((s, i));
                 } else if o.open {
                     out.open = Some((s, i));
+                }
+                if o.menu {
+                    out.menu = Some((s, i));
                 }
             }
             if section.cards.is_empty() {

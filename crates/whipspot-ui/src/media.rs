@@ -77,6 +77,8 @@ pub struct MediaOut {
     pub queue_rect: Option<Rect>,
     /// The quality pill's rect; `None` when the pill is not drawn.
     pub pill_rect: Option<Rect>,
+    /// A secondary click landed on the cover or the title column: where (D11).
+    pub track_menu: Option<(f32, f32)>,
 }
 
 /// Where a pointer is on the ring.
@@ -858,6 +860,22 @@ impl MediaControl {
                 shadow(p, rect, radius, 26.0, 1.0);
             }
             glass(p, k, rect, radius, k.surface().panel_alpha, true);
+        }
+
+        // A secondary click on the cover or the title column asks for the track's menu. The
+        // region lies under the artist links and the heart (drawn after it), which keep their
+        // own clicks.
+        if has {
+            let area = Rect::new(
+                g.thumb.x,
+                rect.y,
+                (g.text_x + g.title_max - g.thumb.x).max(g.thumb.w),
+                rect.h,
+            );
+            let r = ui.interact(ui.id("media-track"), area, Sense::CLICK);
+            if r.secondary_clicked {
+                out.track_menu = ui.pointer_pos();
+            }
         }
 
         // Left: the cover, the title and the artist, then the like heart in its slot; a new track

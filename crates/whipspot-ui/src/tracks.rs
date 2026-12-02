@@ -179,6 +179,9 @@ pub struct PaneResult {
     pub retry: bool,
     /// The row to play: its position in the visible rows.
     pub play: Option<usize>,
+    /// A secondary click landed on this row: its index in the slot's items (not in the visible
+    /// rows).
+    pub menu: Option<usize>,
 }
 
 /// Which columns a page's table has.
@@ -518,6 +521,7 @@ impl TrackTable {
             out.menu = resp.context.map(|r| r.0 as usize);
             self.out = out;
         }
+        result.menu = resp.context.map(|r| r.0 as usize);
         self.rows.extend_from_slice(&rows);
         self.list = list;
 
