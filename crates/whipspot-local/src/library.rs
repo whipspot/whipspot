@@ -471,8 +471,7 @@ impl Catalog {
     /// Case-insensitive substring search on title, artist and album: title matches first, then
     /// artist, then album, each in catalog order. An empty query finds nothing.
     pub fn search(&self, query: &str, offset: u32) -> TrackPage {
-        let q: String = query.trim().chars().take(MAX_QUERY_CHARS).collect();
-        let q = q.to_lowercase();
+        let q = Self::fold_query(query);
         if q.is_empty() {
             return self.track_page(&[], offset);
         }
@@ -488,6 +487,57 @@ impl Catalog {
         }
         let all: Vec<usize> = ranked.concat();
         self.track_page(&all, offset)
+    }
+
+    /// The trimmed, length-capped, case-folded form of a search query; empty finds nothing.
+    fn fold_query(query: &str) -> String {
+        let q: String = query.trim().chars().take(MAX_QUERY_CHARS).collect();
+        q.to_lowercase()
+    }
+
+    /// Case-insensitive substring search on album title and album artist: title matches first,
+    /// then artist, each in catalog order. An empty query finds nothing.
+    pub fn search_albums(&self, query: &str, offset: u32) -> AlbumPage {
+        let q = Self::fold_query(query);
+        let mut ranked: [Vec<usize>; 2] = Default::default();
+        if !q.is_empty() {
+            for (i, a) in self.albums.iter().enumerate() {
+                if a.album.name.to_lowercase().contains(&q) {
+                    ranked[0].push(i);
+                } else if a.album.artist.to_lowercase().contains(&q) {
+                    ranked[1].push(i);
+                }
+            }
+        }
+        let all: Vec<usize> = ranked.concat();
+        let (items, next_offset, total) = page(&all, offset, |&i| self.albums[i].album.clone());
+        AlbumPage {
+            items,
+            skipped: 0,
+            next_offset,
+            total,
+        }
+    }
+
+    /// Case-insensitive substring search on playlist names, in catalog order. An empty query
+    /// finds nothing.
+    pub fn search_playlists(&self, query: &str, offset: u32) -> PlaylistPage {
+        let q = Self::fold_query(query);
+        let all: Vec<usize> = if q.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.playlists.len())
+                .filter(|&i| self.playlists[i].playlist.name.to_lowercase().contains(&q))
+                .collect()
+        };
+        let (items, next_offset, total) =
+            page(&all, offset, |&i| self.playlists[i].playlist.clone());
+        PlaylistPage {
+            items,
+            skipped: 0,
+            next_offset,
+            total,
+        }
     }
 
     /// The tracks of `paths` (favourites, newest first) that are indexed, as a page.

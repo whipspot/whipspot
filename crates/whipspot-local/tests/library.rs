@@ -198,6 +198,90 @@ fn write_flac(rig: &Rig, name: &str, tags: &[(&str, &str)]) {
 }
 
 #[tokio::test]
+async fn albums_and_playlists_are_searched_title_hits_before_artist_hits() {
+    let rig = Rig::new();
+    write_flac(
+        &rig,
+        "tribute.flac",
+        &[
+            ("TITLE", "Cover Song"),
+            ("ARTIST", "Someone"),
+            ("ALBUMARTIST", "Someone"),
+            ("ALBUM", "Fixture Tribute"),
+        ],
+    );
+    write_flac(
+        &rig,
+        "band.flac",
+        &[
+            ("TITLE", "Loud"),
+            ("ARTIST", "The FIXTURE Band"),
+            ("ALBUMARTIST", "The FIXTURE Band"),
+            ("ALBUM", "Zed"),
+        ],
+    );
+    let p = rig.scanned();
+    let lib = p.library().unwrap();
+    assert!(p.info().caps.search_albums && p.info().caps.search_playlists);
+
+    // Title hits (catalog order), then the album artist's.
+    let found = lib.search_albums("fIxTuRe", 0).await.unwrap();
+    let names: Vec<&str> = found.items.iter().map(|a| a.name.as_str()).collect();
+    let catalog: Vec<String> = lib
+        .albums(0)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|a| a.name)
+        .collect();
+    let in_catalog_order: Vec<&str> = catalog
+        .iter()
+        .map(String::as_str)
+        .filter(|n| ["Fixture Album", "Fixture Tribute"].contains(n))
+        .collect();
+    assert_eq!(names[..2], in_catalog_order[..]);
+    assert_eq!(names[2], "Zed");
+    assert_eq!(
+        (names.len(), found.next_offset, found.total),
+        (3, None, Some(3))
+    );
+    // Only the album artist, case folded; nothing for nonsense; an empty query finds nothing.
+    let by_artist = lib.search_albums("the fixture b", 0).await.unwrap();
+    assert_eq!(by_artist.items.len(), 1);
+    assert_eq!(by_artist.items[0].name, "Zed");
+    assert!(
+        lib.search_albums("zz-nothing", 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(lib.search_albums("", 0).await.unwrap().items.is_empty());
+    assert!(lib.search_albums("   ", 0).await.unwrap().items.is_empty());
+    // Past the end is an empty page, not an error.
+    assert!(
+        lib.search_albums("fixture", 100)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    let mixes = lib.search_playlists("MI", 0).await.unwrap();
+    assert_eq!(mixes.items.len(), 1);
+    assert_eq!(mixes.items[0].name, "mix");
+    assert!(
+        lib.search_playlists("zz-nothing", 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(lib.search_playlists("", 0).await.unwrap().items.is_empty());
+}
+
+#[tokio::test]
 async fn artists_and_albums_open_by_uri() {
     let rig = Rig::new();
     // A guest track: the album is Other Artist's, the track names Other Artist and (in another
