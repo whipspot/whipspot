@@ -118,8 +118,8 @@ impl Provider for YtMusicProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
-                search_albums: false,
-                search_playlists: false,
+                search_albums: true,
+                search_playlists: true,
             },
             auth_steps: auth_steps(),
         }

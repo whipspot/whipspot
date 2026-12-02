@@ -745,6 +745,24 @@ fn header_actions(header: &Value) -> (Option<String>, Option<bool>) {
 
 /// A page of search results (songs). An answer with no results is an empty page.
 pub fn search_page(resp: &Value) -> Option<Page<TrackRow>> {
+    search_rows(resp, |row| parse_track_row(row, None))
+}
+
+/// A page of album search results: rows whose browse id is an album's (`MPRE...`); a row of
+/// another kind is skipped and counted.
+pub fn search_albums_page(resp: &Value) -> Option<Page<Album>> {
+    search_rows(resp, parse_search_album)
+}
+
+/// A page of playlist search results: rows whose browse id is a playlist's (`VL...`); a row of
+/// another kind (a radio, an artist) is skipped and counted.
+pub fn search_playlists_page(resp: &Value) -> Option<Page<Playlist>> {
+    search_rows(resp, parse_search_playlist)
+}
+
+/// The rows of a search answer (the first page or a continuation) through `parse`. An answer with
+/// no results is an empty page, one that is not an object is not a page.
+fn search_rows<T>(resp: &Value, parse: impl Fn(&Value) -> Option<T>) -> Option<Page<T>> {
     if !resp.is_object() {
         return None;
     }
@@ -772,7 +790,7 @@ pub fn search_page(resp: &Value) -> Option<Page<TrackRow>> {
     let mut items = Vec::new();
     let mut skipped = 0u32;
     for row in &rows {
-        match parse_track_row(row, None) {
+        match parse(row) {
             Some(t) => items.push(t),
             None => skipped = skipped.saturating_add(1),
         }
@@ -783,6 +801,68 @@ pub fn search_page(resp: &Value) -> Option<Page<TrackRow>> {
         skipped,
         raw,
         next: if raw == 0 { None } else { next },
+    })
+}
+
+/// What a search row says: its browse id, its title and the runs of its second column.
+struct SearchRow<'a> {
+    browse_id: &'a str,
+    title: String,
+    runs: &'a [Value],
+    row: &'a Value,
+}
+
+fn search_row(item: &Value) -> Option<SearchRow<'_>> {
+    let row = item.get("musicResponsiveListItemRenderer")?;
+    let browse_id = get_str(row, "navigationEndpoint.browseEndpoint.browseId")?;
+    let title = get_str(
+        row,
+        "flexColumns.0.musicResponsiveListItemFlexColumnRenderer.text.runs.0.text",
+    )
+    .map(clean)
+    .filter(|n| !n.is_empty())?;
+    let runs = get_array(
+        row,
+        "flexColumns.1.musicResponsiveListItemFlexColumnRenderer.text.runs",
+    )
+    .unwrap_or(&[]);
+    Some(SearchRow {
+        browse_id,
+        title,
+        runs,
+        row,
+    })
+}
+
+fn parse_search_album(item: &Value) -> Option<Album> {
+    let r = search_row(item)?;
+    let id = ids::album_uri(r.browse_id)?;
+    Some(album_from_runs(
+        id,
+        r.title,
+        r.runs,
+        images_at(
+            r.row,
+            "thumbnail.musicThumbnailRenderer.thumbnail.thumbnails",
+        ),
+    ))
+}
+
+fn parse_search_playlist(item: &Value) -> Option<Playlist> {
+    let r = search_row(item)?;
+    if !r.browse_id.starts_with("VL") {
+        return None;
+    }
+    let id = ids::playlist_uri(ids::playlist_id_of_browse_id(r.browse_id)?)?;
+    Some(Playlist {
+        id,
+        name: r.title,
+        readable: Readable::Readable,
+        track_count: runs_track_count(r.runs),
+        images: images_at(
+            r.row,
+            "thumbnail.musicThumbnailRenderer.thumbnail.thumbnails",
+        ),
     })
 }
 
@@ -799,8 +879,11 @@ fn two_row_browse_id(d: &Value) -> Option<&str> {
 
 /// "12 songs" or "1 song" among the subtitle's runs.
 fn subtitle_track_count(d: &Value) -> Option<u32> {
-    get_array(d, "subtitle.runs")?
-        .iter()
+    runs_track_count(get_array(d, "subtitle.runs")?)
+}
+
+fn runs_track_count(runs: &[Value]) -> Option<u32> {
+    runs.iter()
         .filter_map(|r| r.get("text").and_then(Value::as_str))
         .find_map(|t| {
             let (n, rest) = t.trim().split_once(' ')?;
@@ -842,12 +925,24 @@ fn parse_album(item: &Value) -> Option<Album> {
     let name = get_str(d, "title.runs.0.text")
         .map(clean)
         .filter(|n| !n.is_empty())?;
+    Some(album_from_runs(
+        id,
+        name,
+        get_array(d, "subtitle.runs").unwrap_or(&[]),
+        images_at(
+            d,
+            "thumbnailRenderer.musicThumbnailRenderer.thumbnail.thumbnails",
+        ),
+    ))
+}
 
+/// An album from its uri, its name, the runs of its subtitle (the type, then the artists and the
+/// year, as a grid card and a search row both give them) and its covers.
+fn album_from_runs(id: String, name: String, subtitle: &[Value], images: Vec<ImageRef>) -> Album {
     let mut artists: Vec<String> = Vec::new();
     let mut refs: Vec<EntityRef> = Vec::new();
     let mut loose: Vec<String> = Vec::new();
     let mut year = None;
-    let subtitle = get_array(d, "subtitle.runs").unwrap_or(&[]);
     let kind = subtitle
         .first()
         .and_then(|r| r.get("text").and_then(Value::as_str))
@@ -876,20 +971,17 @@ fn parse_album(item: &Value) -> Option<Album> {
     if artists.is_empty() {
         artists = loose;
     }
-    Some(Album {
+    Album {
         uri: id.clone(),
         id,
         name,
         artist: dedup_join(artists),
         track_count: None,
-        images: images_at(
-            d,
-            "thumbnailRenderer.musicThumbnailRenderer.thumbnail.thumbnails",
-        ),
+        images,
         year,
         artists: refs,
         kind,
-    })
+    }
 }
 
 /// One release of an artist page's carousel or "More" grid. The kind is the group's (an album

@@ -367,6 +367,51 @@ fn playlist_grid_item(id: &str, name: &str, count: usize) -> Value {
     }})
 }
 
+/// The search filters of the albums and the playlists, as `whipspot-ytmusic` sends them.
+pub const ALBUMS_PARAMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
+pub const PLAYLISTS_PARAMS: &str = "Eg-KAQwIABAAGAAgACgBMABqChAEEAMQCRAFEAo%3D";
+
+fn flex_runs(runs: Vec<Value>) -> Value {
+    json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": runs}}})
+}
+
+/// An album search result: the row's own browse id, the title, then the type, artist and year.
+pub fn search_album_row(r: &Release) -> Value {
+    let artist = release_artists(r.id).first().copied().unwrap_or(AR_ALB);
+    json!({"musicResponsiveListItemRenderer": {
+        "navigationEndpoint": {"browseEndpoint": {"browseId": r.id}},
+        "flexColumns": [
+            flex_runs(vec![json!({"text": r.title})]),
+            flex_runs(vec![
+                json!({"text": r.label}),
+                json!({"text": " • "}),
+                artist_run(artist),
+                json!({"text": " • "}),
+                json!({"text": r.year}),
+            ]),
+        ],
+        "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": thumbs(r.id)}}},
+    }})
+}
+
+/// A playlist search result: `VL` + the id, the title, then the type, the author and the size.
+pub fn search_playlist_row(id: &str, name: &str, count: usize) -> Value {
+    json!({"musicResponsiveListItemRenderer": {
+        "navigationEndpoint": {"browseEndpoint": {"browseId": format!("VL{id}")}},
+        "flexColumns": [
+            flex_runs(vec![json!({"text": name})]),
+            flex_runs(vec![
+                json!({"text": "Playlist"}),
+                json!({"text": " • "}),
+                json!({"text": "Some User"}),
+                json!({"text": " • "}),
+                json!({"text": format!("{count} songs")}),
+            ]),
+        ],
+        "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": thumbs(id)}}},
+    }})
+}
+
 fn new_playlist_button() -> Value {
     json!({"musicTwoRowItemRenderer": {
         "title": {"runs": [{"text": "New playlist"}]},
@@ -889,7 +934,41 @@ impl FakeYt {
         };
         let continuing = query_param(url, "ctoken").is_some();
         let arg = hex(query.as_bytes());
-        let Some(rows) = self.track_rows("s", &arg) else {
+        let q = query.to_lowercase();
+        let rows = match body.get("params").and_then(Value::as_str) {
+            Some(ALBUMS_PARAMS) => Some(
+                RELEASES
+                    .iter()
+                    .filter(|r| {
+                        let artist = release_artists(r.id)
+                            .first()
+                            .map_or(String::new(), |a| a.0.to_lowercase());
+                        r.title.to_lowercase().contains(&q) || artist.contains(&q)
+                    })
+                    .map(search_album_row)
+                    .collect::<Vec<_>>(),
+            ),
+            Some(PLAYLISTS_PARAMS) => {
+                let acct = self.account.lock().unwrap();
+                let mut all: Vec<(String, String, usize)> = PLAYLISTS
+                    .iter()
+                    .map(|(id, name, t)| ((*id).to_owned(), (*name).to_owned(), t.len()))
+                    .collect();
+                all.extend(
+                    acct.extra_playlists
+                        .iter()
+                        .map(|(id, name, t)| (id.clone(), name.clone(), t.len())),
+                );
+                Some(
+                    all.iter()
+                        .filter(|(_, name, _)| name.to_lowercase().contains(&q))
+                        .map(|(id, name, n)| search_playlist_row(id, name, *n))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            _ => self.track_rows("s", &arg),
+        };
+        let Some(rows) = rows else {
             return status(400);
         };
         if rows.is_empty() {
