@@ -305,6 +305,8 @@ pub struct NativeUi {
     /// The idle view's hold zones (lyrics, links, heart) as the last frame drew them; empty while
     /// the sheet shows (D3).
     hold: Vec<Rect>,
+    /// The user's scroll of the idle view's lyrics (D7).
+    lyric_scroll: lyrics::LyricScroll,
     /// The window title was clicked last frame (the idle machine reads it next frame).
     title_toggle: bool,
     /// Something outside the frame's events asked for the browse view (a shortcut, the queue
@@ -360,6 +362,7 @@ impl NativeUi {
             pointer_out: false,
             hold: Vec::new(),
             title_toggle: false,
+            lyric_scroll: lyrics::LyricScroll::default(),
             wake: false,
             spectrum: Spectrum::default(),
             peaks: spectrum::Peaks::default(),
@@ -593,6 +596,7 @@ impl NativeUi {
                     &mut self.art,
                     &mut self.likes,
                     player,
+                    None,
                 );
             });
         }
@@ -608,6 +612,7 @@ impl NativeUi {
                     &mut self.art,
                     &mut self.likes,
                     player,
+                    Some(&mut self.lyric_scroll),
                 );
             });
         }

@@ -25,7 +25,7 @@ use crate::draw::{
 };
 use crate::likes::{self, LikeBook};
 use crate::link::{self, Face, Place};
-use crate::lyrics as lyric_view;
+use crate::lyrics::{self as lyric_view, LyricScroll};
 use crate::theme::{Decor, Labels, Look, Rule};
 
 /// The block sits this much higher than the rect's centre: room for the visualiser's crest.
@@ -244,6 +244,7 @@ fn hold_zone(r: Rect) {
 }
 
 /// Draws the idle view of `model` in `rect` (the window less a caption's height top and bottom; the media control is hidden then).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn idle(
     ui: &mut Ui<'_>,
     rect: Rect,
@@ -252,6 +253,7 @@ pub(crate) fn idle(
     art: &mut ArtCache,
     likes: &mut LikeBook,
     player: &PlayerHandle,
+    scroll: Option<&mut LyricScroll>,
 ) {
     let state: &PlayerState = &model.state;
     let Some(now) = &state.current else {
@@ -281,6 +283,7 @@ pub(crate) fn idle(
                 shown,
                 cover_art,
                 (art, likes, player),
+                scroll,
             );
         }
     }
@@ -449,6 +452,7 @@ fn side(
     shown: Option<&Lyrics>,
     cover_art: Option<Art>,
     (art, likes, player): (&mut ArtCache, &mut LikeBook, &PlayerHandle),
+    scroll: Option<&mut LyricScroll>,
 ) {
     let Some(now) = &state.current else {
         return;
@@ -580,8 +584,8 @@ fn side(
             m.cy,
             look,
             lyrics,
-            position,
-            track.duration_ms,
+            (position, track.duration_ms),
+            scroll.map(|s| (track.uri.as_str(), s)),
         );
         if state.play_state == PlayState::Playing
             && let Some(after) = lyric_view::repaint_in(lyrics, position)
