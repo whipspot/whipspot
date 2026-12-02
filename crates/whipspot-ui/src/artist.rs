@@ -43,10 +43,10 @@ const SECTION_GAP: f32 = 30.0;
 /// The Popular table's top below its heading.
 const POPULAR_TOP: f32 = 36.0;
 /// Chips: height, text size, padding each side and the gap between.
-const CHIP_H: f32 = 32.0;
+pub(crate) const CHIP_H: f32 = 32.0;
 const CHIP_TEXT: f32 = 13.0;
 const CHIP_PAD: f32 = 16.0;
-const CHIP_GAP: f32 = 8.0;
+pub(crate) const CHIP_GAP: f32 = 8.0;
 /// The tiles' top below the chips, and the page's end padding.
 const TILES_TOP: f32 = 24.0;
 const BOTTOM_PAD: f32 = 36.0;
@@ -314,21 +314,8 @@ impl ArtistView {
             let mut cx = if beside { c.x + heading_w + 24.0 } else { c.x };
             for ch in &chip_list {
                 let r = Rect::new(cx, chips_y, ch.w, CHIP_H);
-                page_box(BoxKind::Control, r);
-                let resp = ui.interact(
-                    ui.id(("artist-chip", ch.group as u8)),
-                    r,
-                    Sense::CLICK_FOCUS,
-                );
-                if resp.hovered {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                let p = ui.painter();
-                chip(p, k, r, &ch.label, ch.group == group, resp.hovered);
-                if resp.focus_visible {
-                    p.ring(r, CHIP_H / 2.0, 1.5, k.a, true);
-                }
-                if resp.clicked {
+                let id = ("artist-chip", ch.group as u8);
+                if chip_button(ui, k, id, r, &ch.label, ch.group == group) {
                     chosen = Some(ch.group);
                 }
                 cx += ch.w + CHIP_GAP;
@@ -760,6 +747,34 @@ fn count(slot: &Slot<Album>) -> Option<u32> {
     slot.total().or_else(|| {
         (!slot.has_more() && !slot.items().is_empty()).then_some(slot.items().len() as u32)
     })
+}
+
+/// A chip button in `r`: drawn as [`chip`] with the pointer cursor and the focus ring; whether it
+/// was clicked.
+pub(crate) fn chip_button(
+    ui: &mut Ui<'_>,
+    k: &Look,
+    id: impl std::hash::Hash,
+    r: Rect,
+    label: &str,
+    selected: bool,
+) -> bool {
+    page_box(BoxKind::Control, r);
+    let resp = ui.interact(ui.id(id), r, Sense::CLICK_FOCUS);
+    if resp.hovered {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let p = ui.painter();
+    chip(p, k, r, label, selected, resp.hovered);
+    if resp.focus_visible {
+        p.ring(r, CHIP_H / 2.0, 1.5, k.a, true);
+    }
+    resp.clicked
+}
+
+/// A chip's width for `label`: the estimated text and the padding each side.
+pub(crate) fn chip_width(label: &str) -> f32 {
+    estimate_width(label) + 2.0 * CHIP_PAD
 }
 
 /// A chip: the selected one a light pill with dark text, the others glass with a thin line.

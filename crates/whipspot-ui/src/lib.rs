@@ -35,6 +35,7 @@ pub mod palette;
 mod queue;
 mod scroll_memory;
 mod search;
+pub use search::SearchKind;
 mod settings;
 mod shortcuts;
 mod signal;
@@ -191,6 +192,8 @@ pub struct Force {
     pub tour: Option<usize>,
     /// The artist page's selected release chip, whatever was clicked.
     pub group: Option<whipspot_core::provider::ReleaseGroup>,
+    /// The Search page's selected chip, whatever was clicked.
+    pub search_kind: Option<SearchKind>,
 }
 
 /// How much of a music service's streaming bitrate the user allows (MD88). The view shows the

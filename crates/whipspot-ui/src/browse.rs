@@ -21,14 +21,14 @@ use crate::grid::{self, Art, CardSpec, Covers, HomeOut, Page, PageOut, Section, 
 use crate::history::{History, Route, Tab, tab_of};
 use crate::layout;
 use crate::library::{
-    Access, LibraryAnswer, LibraryModel, ListKind, PrefillAnswer, ProviderChoice, Slot,
-    library_entry,
+    Access, LibraryAnswer, LibraryModel, ListKind, PrefillAnswer, ProviderChoice, SearchKinds,
+    Slot, library_entry,
 };
 use crate::likes::LikeBook;
 use crate::pages::{self, FilterCache, Hero, HeroOut, Save};
 use crate::queue::QueuePane;
 use crate::scroll_memory::{self, Restore, Scrolled, Step};
-use crate::search;
+use crate::search::{self, SearchKind};
 use crate::settings::{SettingsOut, SettingsPane, SettingsView};
 use crate::theme::Look;
 use crate::topbar::{Switch, TopBar, TopState};
@@ -48,6 +48,11 @@ const REFUSED_W: f32 = 560.0;
 const REFUSED_MARGIN: f32 = 24.0;
 /// The Retry button: the size of the account view's Log in.
 const RETRY_SIZE: (f32, f32) = (104.0, 32.0);
+/// What a search page with chips moves down: the chips' height and the gap under them.
+const SEARCH_SHIFT: f32 = artist::CHIP_H + 16.0;
+/// The album and playlist result grids' band for the chip row: from the cards' usual top to
+/// the chips' bottom and the artist page's gap under chips (24).
+const SEARCH_BAND: f32 = grid::BAND_TOP + artist::CHIP_H + 24.0 - 72.0;
 /// The track pages' header: its height below the content top, and the table's inset.
 const TRACKS_TOP: f32 = 64.0;
 const TABLE_INSET: f32 = 12.0;
@@ -68,6 +73,8 @@ pub struct Browse {
     anchors: Anchors,
     /// The last query `search` was given; the library runs it once a provider is usable.
     pending_query: Option<String>,
+    /// The kind of result on show on the Search page (chips, D10); Songs after every submit.
+    search_kind: SearchKind,
     /// A play disc was pressed: this route plays its first track once its first page is in.
     play_when_loaded: Option<Route>,
     pane: TrackTable,
@@ -129,6 +136,7 @@ impl Browse {
             top: TopBar::default(),
             anchors: Anchors::default(),
             pending_query: None,
+            search_kind: SearchKind::default(),
             play_when_loaded: None,
             pane: TrackTable::default(),
             artist: ArtistView::default(),
@@ -226,7 +234,26 @@ impl Browse {
     pub fn search(&mut self, query: &str) {
         self.top.set_text(query);
         self.pending_query = Some(query.to_owned());
+        self.restore = None;
         self.history.push(Route::Search);
+    }
+
+    /// The kinds beyond songs the library provider on show can search.
+    fn search_kinds(&self, state: &PlayerState) -> SearchKinds {
+        state
+            .providers
+            .iter()
+            .find(|p| p.info.caps.library && Some(p.info.id) == self.library.provider())
+            .map_or_else(SearchKinds::default, |p| search::kinds_of(&p.info.caps))
+    }
+
+    /// Starts a search for `query`: every kind the provider can search loads from the start,
+    /// Songs is on show, and a scroll restore of the page it replaces ends (a push onto the
+    /// route already on show does not change the history's generation, so it would run on).
+    fn begin_search(&mut self, query: &str, kinds: SearchKinds) {
+        self.library.start_search(query, kinds);
+        self.search_kind = SearchKind::Songs;
+        self.restore = None;
     }
 
     /// Takes the notices this sheet consumes: library pages and prefills go to the library
@@ -318,7 +345,8 @@ impl Browse {
         if self.library.provider().is_some()
             && let Some(query) = self.pending_query.take()
         {
-            self.library.start_search(&query);
+            self.begin_search(&query, self.search_kinds(state));
+            self.library.pump(player);
         }
         ui.painter().on(LayerId::Popup);
 
@@ -356,9 +384,10 @@ impl Browse {
             self.navigate(Route::Settings);
         }
         if let Some(query) = out.submit {
-            self.library.start_search(&query);
+            self.begin_search(&query, self.search_kinds(state));
             self.pending_query = None;
             self.history.push(Route::Search);
+            self.library.pump(player);
         }
 
         let now = ui.time();
@@ -552,7 +581,14 @@ impl Browse {
                 );
                 self.filter_focused = out.filter_focused;
             }
-            _ => self.tracks(ui, (sheet, c), route, on, covers, likes),
+            _ => {
+                if route == &Route::Search
+                    && let Some(kind) = force.search_kind
+                {
+                    self.search_kind = kind;
+                }
+                self.tracks(ui, (sheet, c), route, on, covers, likes);
+            }
         }
     }
 
@@ -598,10 +634,12 @@ impl Browse {
     }
 
     fn album_cards(&self, state: &PlayerState) -> Vec<CardSpec> {
+        Self::album_cards_of(self.library.albums.items(), state)
+    }
+
+    fn album_cards_of(items: &[Album], state: &PlayerState) -> Vec<CardSpec> {
         let now = state.current.as_ref().map(|n| &n.track);
-        self.library
-            .albums
-            .items()
+        items
             .iter()
             .map(|a| CardSpec {
                 title: a.name.clone(),
@@ -615,12 +653,11 @@ impl Browse {
     }
 
     fn playlist_cards(&self) -> Vec<CardSpec> {
-        self.library
-            .playlists
-            .items()
-            .iter()
-            .map(|p| self.playlist_card(p))
-            .collect()
+        self.playlist_cards_of(self.library.playlists.items())
+    }
+
+    fn playlist_cards_of(&self, items: &[Playlist]) -> Vec<CardSpec> {
+        items.iter().map(|p| self.playlist_card(p)).collect()
     }
 
     fn liked_card(&self) -> CardSpec {
@@ -740,10 +777,12 @@ impl Browse {
         let (look, player) = (on.look, on.player);
         let cards = self.playlist_cards();
         let slot = &self.library.playlists;
+        let sub = count_of(slot).map(|n| format!("{n} in your library"));
         let page = Page {
             scope: "playlists",
+            serial: 0,
             title: "Playlists",
-            count: count_of(slot),
+            sub: sub.as_deref(),
             cards: &cards,
             status: status_of(slot, "No playlists."),
         };
@@ -771,10 +810,12 @@ impl Browse {
         } = *on;
         let cards = self.album_cards(state);
         let slot = &self.library.albums;
+        let sub = count_of(slot).map(|n| format!("{n} in your library"));
         let page = Page {
             scope: "albums",
+            serial: 0,
             title: "Albums",
-            count: count_of(slot),
+            sub: sub.as_deref(),
             cards: &cards,
             status: status_of(slot, "No saved albums."),
         };
@@ -802,6 +843,16 @@ impl Browse {
         } else {
             let slot_empty = match kind {
                 ListKind::Playlists => self.library.playlists.items().is_empty(),
+                ListKind::SearchAlbums => self
+                    .library
+                    .search_albums
+                    .as_ref()
+                    .is_none_or(|s| s.items().is_empty()),
+                ListKind::SearchPlaylists => self
+                    .library
+                    .search_playlists
+                    .as_ref()
+                    .is_none_or(|s| s.items().is_empty()),
                 _ => self.library.albums.items().is_empty(),
             };
             if out.near_end || slot_empty {
@@ -876,10 +927,27 @@ impl Browse {
             self.filter.clear();
             self.filter_for = Some(route.clone());
         }
+        // A search whose provider also finds albums and playlists has chips (D10): the kind on
+        // show is one of them, and the grids replace the track page.
+        let chips = if route == &Route::Search && self.library.search.is_some() {
+            search::chips(self.search_kinds(state))
+        } else {
+            Vec::new()
+        };
+        if self.search_kind != SearchKind::Songs && chips.contains(&self.search_kind) {
+            self.filter_focused = false;
+            self.search_grid(ui, (sheet, c), &chips, on, covers);
+            return;
+        }
         let current = state.current.as_ref().map(|n| n.track.uri.as_str());
         let album_page = matches!(route, Route::Album { .. });
         let has_hero = matches!(route, Route::Playlist { .. } | Route::Album { .. });
-        let geo = pages::geometry(sheet.w + 2.0 * layout::SHEET_X, c, has_hero);
+        let mut geo = pages::geometry(sheet.w + 2.0 * layout::SHEET_X, c, has_hero);
+        if !chips.is_empty() {
+            geo.filter.y += SEARCH_SHIFT;
+            geo.table.y += SEARCH_SHIFT;
+            geo.table.h = (geo.table.h - SEARCH_SHIFT).max(0.0);
+        }
         let slot = kind.and_then(|k| slot_of(&self.library, k));
         let count = slot.and_then(count_of);
         if hearts.is_some()
@@ -956,6 +1024,18 @@ impl Browse {
             let (title, sub) = page_header(route, count);
             grid::header(ui.painter(), look, c, &title, sub.as_deref());
         }
+        if !chips.is_empty()
+            && let Some(kind) = search::chip_row(
+                ui,
+                look,
+                (c.x, c.y + grid::BAND_TOP),
+                &chips,
+                SearchKind::Songs,
+            )
+        {
+            self.search_kind = kind;
+            ui.request_repaint_at(ui.time());
+        }
 
         let Some(slot) = slot else {
             self.filter_focused = false;
@@ -1018,6 +1098,97 @@ impl Browse {
                 self.library.request_for_filter(kind, &self.filter, player);
             }
         }
+    }
+
+    /// The Search page's Albums or Playlists chip: the header, the chips and the cards of what
+    /// the search found of that kind, paging on scroll (D10).
+    fn search_grid(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (sheet, c): (Rect, Rect),
+        chips: &[SearchKind],
+        on: &Show<'_>,
+        covers: &mut Covers<'_>,
+    ) {
+        let Show {
+            look,
+            state,
+            player,
+            ..
+        } = *on;
+        let kind = self.search_kind;
+        ui.painter().on(LayerId::Popup);
+        let (cards, status, serial, count, growing) = match kind {
+            SearchKind::Albums => {
+                let Some(slot) = self.library.search_albums.as_ref() else {
+                    return;
+                };
+                (
+                    Self::album_cards_of(slot.items(), state),
+                    status_of(slot, "No albums."),
+                    slot.serial(),
+                    count_of(slot),
+                    can_grow(slot),
+                )
+            }
+            _ => {
+                let Some(slot) = self.library.search_playlists.as_ref() else {
+                    return;
+                };
+                (
+                    self.playlist_cards_of(slot.items()),
+                    status_of(slot, "No playlists."),
+                    slot.serial(),
+                    count_of(slot),
+                    can_grow(slot),
+                )
+            }
+        };
+        let sub = count.map(|n| format!("{n} {}", if n == 1 { "result" } else { "results" }));
+        let page = Page {
+            scope: if kind == SearchKind::Albums {
+                "search-albums"
+            } else {
+                "search-playlists"
+            },
+            serial,
+            title: "Search",
+            sub: sub.as_deref(),
+            cards: &cards,
+            status,
+        };
+        let (vp, mut chosen) = (grid::viewport(sheet), None);
+        let out = grid::collection_with(
+            ui,
+            vp,
+            c,
+            look,
+            &page,
+            covers,
+            self.want,
+            SEARCH_BAND,
+            &mut |ui, at| chosen = search::chip_row(ui, look, at, chips, kind),
+        );
+        self.scrolled = out.scrolled.map(|s| scrolled_of(s, growing));
+        if let Some(k) = chosen {
+            self.search_kind = k;
+            ui.request_repaint_at(ui.time());
+        }
+        let list = kind.list();
+        self.page_out(out, list, player, move |s, i| match list {
+            ListKind::SearchAlbums => s
+                .library
+                .search_albums
+                .as_ref()
+                .and_then(|l| l.items().get(i))
+                .map(release_route),
+            _ => s
+                .library
+                .search_playlists
+                .as_ref()
+                .and_then(|l| l.items().get(i))
+                .map(Self::playlist_route),
+        });
     }
 
     /// The artist page of `open` (its uri, the name and portraits the link knew).
@@ -1513,7 +1684,11 @@ fn slot_of(library: &LibraryModel, kind: ListKind) -> Option<&Slot<Track>> {
         ListKind::OpenPlaylist => library.open_playlist.as_ref().map(|o| &o.tracks),
         ListKind::OpenAlbum => library.open_album.as_ref().map(|o| &o.tracks),
         ListKind::Search => library.search.as_ref().map(|o| &o.tracks),
-        ListKind::Playlists | ListKind::Albums | ListKind::Releases(_) => None,
+        ListKind::Playlists
+        | ListKind::Albums
+        | ListKind::SearchAlbums
+        | ListKind::SearchPlaylists
+        | ListKind::Releases(_) => None,
     }
 }
 
@@ -1596,6 +1771,53 @@ mod tests {
             memory_frame(&mut h, &mut sheet, 500, Some((0.0, true))),
             Some(640.0)
         );
+    }
+
+    #[test]
+    fn a_submit_resets_the_chip_and_leaves_the_new_results_at_the_top() {
+        let arrive_at_a_scrolled_search = |h: &mut lune_ui::testing::UiHarness| {
+            let mut sheet = Browse::new(Tab::Home);
+            sheet.navigate(Route::Search);
+            memory_frame(h, &mut sheet, 0, Some((600.0, false)));
+            sheet.navigate(Route::Liked);
+            memory_frame(h, &mut sheet, 16, Some((0.0, false)));
+            assert!(sheet.back());
+            // The back arrival asks for 600 (a restore within RESTORE_FOR).
+            assert_eq!(
+                memory_frame(h, &mut sheet, 100, Some((0.0, true))),
+                Some(600.0)
+            );
+            sheet.search_kind = SearchKind::Albums;
+            sheet
+        };
+        let kinds = SearchKinds {
+            albums: true,
+            playlists: true,
+        };
+        // A submit from the top bar: same route, so the history does not bump its generation.
+        let mut h = lune_ui::testing::UiHarness::new((800.0, 600.0));
+        let mut sheet = arrive_at_a_scrolled_search(&mut h);
+        sheet.begin_search("moon", kinds);
+        sheet.history.push(Route::Search);
+        assert_eq!(
+            sheet.search_kind,
+            SearchKind::Songs,
+            "a new search shows Songs"
+        );
+        assert_eq!(
+            memory_frame(&mut h, &mut sheet, 116, Some((0.0, true))),
+            None
+        );
+        assert!(sheet.restore.is_none());
+        // A search the app was told to run (`Browse::search`) too.
+        let mut h = lune_ui::testing::UiHarness::new((800.0, 600.0));
+        let mut sheet = arrive_at_a_scrolled_search(&mut h);
+        sheet.search("moon");
+        assert_eq!(
+            memory_frame(&mut h, &mut sheet, 116, Some((0.0, true))),
+            None
+        );
+        assert!(sheet.restore.is_none());
     }
 
     #[test]

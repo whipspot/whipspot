@@ -44,6 +44,9 @@ const SECTION_CARDS_TOP: f32 = 40.0;
 const SECTION_GAP: f32 = 12.0;
 /// Most rows one Home section shows, however tall the window.
 const MAX_HOME_ROWS: usize = 4;
+/// The top of a page's band of chips below the content top: where the track page's filter bar
+/// sits under its header.
+pub const BAND_TOP: f32 = 58.0;
 /// The page keeps this much under the last row inside the scroll area.
 const BOTTOM_PAD: f32 = 36.0;
 /// Paging: the next page is asked for when the view is within this many px of the end.
@@ -378,9 +381,11 @@ fn shows(view: Rect, y: f32, h: f32) -> bool {
 pub struct Page<'a> {
     /// Names the page's widgets.
     pub scope: &'static str,
+    /// Names the list shown (a new one starts at the top); 0 for the library's own lists.
+    pub serial: u64,
     pub title: &'a str,
-    /// The "N in your library" count, when known.
-    pub count: Option<u32>,
+    /// The muted text beside the title ("N in your library"), when known.
+    pub sub: Option<&'a str>,
     pub cards: &'a [CardSpec],
     pub status: Status,
 }
@@ -396,10 +401,29 @@ pub fn collection(
     covers: &mut Covers<'_>,
     want: Option<f64>,
 ) -> PageOut {
+    collection_with(ui, vp, c, k, page, covers, want, 0.0, &mut |_, _| {})
+}
+
+/// [`collection`] with a band of `extra` px between the header and the cards, which `band` draws
+/// (inside the scroll area, so it scrolls with the header): it gets the band's top-left, at
+/// [`BAND_TOP`] below the content top.
+#[allow(clippy::too_many_arguments)]
+pub fn collection_with(
+    ui: &mut Ui<'_>,
+    vp: Rect,
+    c: Rect,
+    k: &Look,
+    page: &Page<'_>,
+    covers: &mut Covers<'_>,
+    want: Option<f64>,
+    extra: f32,
+    band: &mut dyn FnMut(&mut Ui<'_>, (f32, f32)),
+) -> PageOut {
     let Page {
         scope,
+        serial,
         title,
-        count,
+        sub,
         cards,
         status,
     } = *page;
@@ -408,13 +432,13 @@ pub fn collection(
     let pitch = w + TEXT_H;
     let opts = ScrollOptions {
         bars: (Bars::Hidden, Bars::Auto),
-        identity: Some(0),
+        identity: Some(serial),
         ..ScrollOptions::default()
     };
     let mut out = PageOut::default();
     let rows = cards.len().div_ceil(cols);
     let tail_h = if status == Status::Failed { 70.0 } else { 0.0 };
-    let content_h = c.y - vp.y + CARDS_TOP + rows as f32 * pitch + tail_h + BOTTOM_PAD;
+    let content_h = c.y - vp.y + CARDS_TOP + extra + rows as f32 * pitch + tail_h + BOTTOM_PAD;
     // Back or forward asked for the offset the page was left at (MD202).
     if let Some(y) = want {
         scroll_memory::reveal_area(
@@ -428,9 +452,9 @@ pub fn collection(
     let area = ui.scroll_area((scope, "page"), vp, &opts, |ui, view| {
         let seen = Rect::new(vp.x, vp.y + view.offset.1 as f32, vp.w, vp.h);
         ui.painter().on(LayerId::Popup);
-        let sub = count.map(|n| format!("{n} in your library"));
-        header(ui.painter(), k, c, title, sub.as_deref());
-        let y0 = c.y + CARDS_TOP;
+        header(ui.painter(), k, c, title, sub);
+        band(ui, (c.x, c.y + BAND_TOP));
+        let y0 = c.y + CARDS_TOP + extra;
         for (i, spec) in cards.iter().enumerate() {
             let (col, row) = (i % cols, i / cols);
             let x = c.x + col as f32 * (w + GAP);

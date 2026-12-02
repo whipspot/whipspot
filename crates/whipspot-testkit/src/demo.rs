@@ -415,6 +415,8 @@ pub struct DemoProvider {
     likes_writable: bool,
     /// An action button text and a status line on the "play" step; none by default.
     helper: Option<Helper>,
+    /// Whether `caps.search_albums` and `caps.search_playlists` are declared (on by default).
+    search_kinds: bool,
     /// Keeps the event channel open; the demo emits no events.
     _ctx: ProviderContext,
 }
@@ -450,6 +452,7 @@ impl DemoProvider {
             saved: Mutex::new(saved),
             likes_writable: true,
             helper: None,
+            search_kinds: true,
             _ctx: ctx,
         }
     }
@@ -458,6 +461,13 @@ impl DemoProvider {
     /// false and `set_liked` is refused.
     pub fn read_only_likes(mut self) -> Self {
         self.likes_writable = false;
+        self
+    }
+
+    /// Declare no album or playlist search (`caps.search_albums` and `caps.search_playlists`
+    /// off), as a provider that only finds songs does; the demo's Search shots of that page use it.
+    pub fn without_search_kinds(mut self) -> Self {
+        self.search_kinds = false;
         self
     }
 
@@ -590,8 +600,8 @@ impl Provider for DemoProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
-                search_albums: true,
-                search_playlists: true,
+                search_albums: self.search_kinds,
+                search_playlists: self.search_kinds,
             },
             auth_steps: vec![
                 AuthStepInfo {
