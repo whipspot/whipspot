@@ -5,6 +5,7 @@
 //! no empty box (MD75). Add and more have no function (MD53, MD75): only theme A's action row
 //! carries the like heart.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -220,6 +221,26 @@ pub(crate) fn idle_want(
             body,
         }),
     }
+}
+
+thread_local! {
+    /// The idle view's hold zones this frame (D3): where a pointer move rests without waking the
+    /// sheet. Links are added by the shell from `link::rects_since`.
+    static ZONES: RefCell<Vec<Rect>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Starts a frame's list of hold zones.
+pub(crate) fn zones_begin() {
+    ZONES.with(|z| z.borrow_mut().clear());
+}
+
+/// The hold zones the idle view drew since [`zones_begin`] (its lyrics area and heart).
+pub(crate) fn zones_take() -> Vec<Rect> {
+    ZONES.with(|z| std::mem::take(&mut *z.borrow_mut()))
+}
+
+fn hold_zone(r: Rect) {
+    ZONES.with(|z| z.borrow_mut().push(r));
 }
 
 /// Draws the idle view of `model` in `rect` (the window less a caption's height top and bottom; the media control is hidden then).
@@ -544,6 +565,7 @@ fn side(
         let hit = Rect::new(c.0 - 14.0, c.1 - 14.0, 28.0, 28.0);
         let writable = entry.likes_writable;
         let liked = likes.state(&track.uri);
+        hold_zone(hit);
         if likes::heart(ui, "idle-heart", hit, look, liked, writable, true) {
             likes.click(&track.uri, writable, player);
         }
@@ -551,6 +573,7 @@ fn side(
 
     if let (Body::Lyrics, Some(lyrics)) = (body, shown) {
         let position = u64::from(state.position_now());
+        hold_zone(m.lyrics);
         lyric_view::lyrics(
             ui,
             m.lyrics,

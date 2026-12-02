@@ -299,6 +299,14 @@ pub struct NativeUi {
     last_mode: Mode,
     /// A pointer button is held (from the events of earlier frames).
     held: bool,
+    /// The pointer is outside the window (the last pointer event was a leave); the next pointer
+    /// event inside it is a re-entry.
+    pointer_out: bool,
+    /// The idle view's hold zones (lyrics, links, heart) as the last frame drew them; empty while
+    /// the sheet shows (D3).
+    hold: Vec<Rect>,
+    /// The window title was clicked last frame (the idle machine reads it next frame).
+    title_toggle: bool,
     /// Something outside the frame's events asked for the browse view (a shortcut, the queue
     /// icon, a demo hook).
     wake: bool,
@@ -349,6 +357,9 @@ impl NativeUi {
             tour: Tour::default(),
             last_mode: Mode::Browse,
             held: false,
+            pointer_out: false,
+            hold: Vec::new(),
+            title_toggle: false,
             wake: false,
             spectrum: Spectrum::default(),
             peaks: spectrum::Peaks::default(),
@@ -553,6 +564,8 @@ impl NativeUi {
         player: &PlayerHandle,
     ) {
         let now = ui.time();
+        now_playing::zones_begin();
+        let links_before = link::count();
         // A track not seen to change has been settled for as long as the app has run.
         let held = track_since.map_or(Duration::MAX, |s| now.saturating_sub(s));
         let want = now_playing::idle_want(ui, rect, state, &mut self.art, player, held);
@@ -598,6 +611,9 @@ impl NativeUi {
                 );
             });
         }
+        // What the next frame's pointer events count as neutral while this view shows (D3).
+        self.hold = now_playing::zones_take();
+        self.hold.extend(link::rects_since(links_before));
     }
 
     /// Whether every cover the last frame drew is registered or given up on (the demo's dumps
@@ -684,19 +700,32 @@ impl NativeUi {
             auto_hide: self.tour.auto_hide(self.auto_hide),
             ..Activity::default()
         };
-        // The media control is only a neutral zone while it is shown (not in the idle view).
+        // The media control is only a neutral zone while it is shown (not in the idle view); in
+        // the idle view the lyrics, links and heart the last frame drew are neutral too.
         let media_shown = self.last_mode != Mode::Idle;
-        let neutral = |pos: &(f32, f32)| idle::is_neutral(*pos, layout, media_shown);
+        let holds: &[Rect] = if self.last_mode == Mode::Idle {
+            &self.hold
+        } else {
+            &[]
+        };
+        let neutral = |pos: &(f32, f32)| {
+            idle::is_neutral(*pos, layout, media_shown) || idle::in_hold(*pos, holds)
+        };
+        let mut pointer_out = self.pointer_out;
         for event in &ui.input().events {
             match event {
                 Event::PointerMoved { pos } => {
+                    a.entered |= std::mem::take(&mut pointer_out);
                     if neutral(pos) {
                         a.neutral = true;
                     } else {
                         a.moved = true;
                     }
                 }
-                Event::PointerLeft => a.left = true,
+                Event::PointerLeft => {
+                    a.left = true;
+                    pointer_out = true;
+                }
                 Event::PointerButton {
                     button: PointerButton::Back,
                     pressed: true,
@@ -714,6 +743,7 @@ impl NativeUi {
                     a.input = true;
                 }
                 Event::PointerButton { pos, pressed, .. } => {
+                    a.entered |= std::mem::take(&mut pointer_out);
                     self.held = *pressed;
                     if neutral(pos) {
                         a.neutral = true;
@@ -722,6 +752,7 @@ impl NativeUi {
                     }
                 }
                 Event::Scroll { pos, .. } => {
+                    a.entered |= std::mem::take(&mut pointer_out);
                     if neutral(pos) {
                         a.neutral = true;
                     } else {
@@ -732,6 +763,9 @@ impl NativeUi {
                 _ => {}
             }
         }
+        self.pointer_out = pointer_out;
+        // A title click toggles the view, except while the tour runs (its cards are for Browse).
+        a.toggle = std::mem::take(&mut self.title_toggle) && !self.tour.running();
         a.button_held = self.held;
         a
     }
@@ -954,6 +988,7 @@ impl NativeUi {
         } else {
             self.idle_swap.reset();
             self.idle_busy = false;
+            self.hold.clear();
         }
 
         // The playing marks bounce while a song plays; ask for frames only while some were drawn.
@@ -1025,15 +1060,32 @@ impl NativeUi {
             self.wake = true;
         }
 
-        caption::draw(ui, layout.caption, &look, &title::window_title(&state).text);
-        window_controls(
+        let title_text = title::window_title(&state).text;
+        caption::draw(ui, layout.caption, &look, &title_text);
+        // The title toggles the views while something is current (not during the tour: its cards
+        // are for the sheet).
+        let title_target = (state.current.is_some() && !self.tour.running()).then(|| TitleTarget {
+            rect: caption::title_rect(ui, layout.caption, &title_text),
+            tip: if mode == Mode::Idle {
+                "Show library"
+            } else {
+                "Show now playing"
+            },
+            tint: draw::alpha(look.ink.light, 0x14),
+        });
+        let title_clicked = window_controls(
             ui,
             win,
             CAPTION_H,
             self.chrome,
             self.maximized,
             &mut self.commands,
+            title_target,
         );
+        if title_clicked {
+            self.title_toggle = true;
+            ui.request_repaint_at(now + FADE_FRAME);
+        }
 
         self.notices.draw(ui);
         // A clicked artist or album link opens its page (the library switches to its provider
@@ -1107,9 +1159,20 @@ pub(crate) fn draw_title(ui: &mut Ui<'_>, win: Rect, chrome: Chrome, title: &str
     p.on(LayerId::Page);
 }
 
+/// The title as a click target in the band (D5).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TitleTarget {
+    pub rect: Rect,
+    /// The tooltip.
+    pub tip: &'static str,
+    /// The fill under a hovered title.
+    pub tint: lune_ui::color::Rgba,
+}
+
 /// The window's own controls, registered last so they sit over the content: the resize edges and
 /// the caption band of height `band_h` (drag, double-click maximise) and the caption buttons when drawn. The window
-/// operations they ask for go to `commands`.
+/// operations they ask for go to `commands`. With a `title` target that part of the band is its
+/// own click widget (a press there never drags the window); the result says it was clicked.
 pub(crate) fn window_controls(
     ui: &mut Ui<'_>,
     win: Rect,
@@ -1117,7 +1180,8 @@ pub(crate) fn window_controls(
     chrome: Chrome,
     maximized: bool,
     commands: &mut Vec<WindowCommand>,
-) {
+    title: Option<TitleTarget>,
+) -> bool {
     let (w, h) = (win.w, win.h);
     let pressed_edge = if chrome.drawn_caption && !maximized {
         if let Some(edge) = ui.pointer_pos().and_then(|p| edge_at(p, w, h)) {
@@ -1134,7 +1198,22 @@ pub(crate) fn window_controls(
     // The band first, so the caption buttons registered after it sit on top.
     let band_id = ui.id("title-band");
     let band = ui.interact(band_id, Rect::new(0.0, 0.0, w, band_h.min(h)), Sense::CLICK);
-    if band.press_started && pressed_edge.is_none() {
+    // The title sits over the band, under the caption buttons.
+    let mut title_clicked = false;
+    let mut on_title = false;
+    if let Some(t) = title {
+        let r = ui.interact(ui.id("title-toggle"), t.rect, Sense::CLICK);
+        on_title = r.press_started || ui.pointer_pos().is_some_and(|p| t.rect.contains(p));
+        title_clicked = r.clicked;
+        if r.hovered {
+            ui.set_cursor(CursorIcon::Pointer);
+            let p = ui.painter();
+            p.on(LayerId::Page);
+            p.fill(t.rect, 8.0, t.tint);
+        }
+        ui.tooltip(&r, t.tip);
+    }
+    if band.press_started && pressed_edge.is_none() && !on_title {
         commands.push(band_command(band.press_count, chrome));
     }
     if chrome.drawn_caption {
@@ -1147,6 +1226,7 @@ pub(crate) fn window_controls(
             commands.push(caption_command(button));
         }
     }
+    title_clicked
 }
 
 /// The window command of a caption button.
@@ -1244,6 +1324,206 @@ mod tests {
         assert!(fresh.tour.running(), "an unseen tour starts at launch");
         assert!(UiPrefs::default().auto_hide);
         assert!(NativeUi::new(chrome, Tab::Home).auto_hide());
+    }
+
+    fn shell() -> NativeUi {
+        let chrome = Chrome {
+            drawn_caption: true,
+            title_inset: 0.0,
+        };
+        NativeUi::new(chrome, Tab::Home).with_prefs(UiPrefs {
+            tour_seen: true,
+            ..UiPrefs::default()
+        })
+    }
+
+    /// The activity of the frame the harness is given (`script` queues its input first).
+    fn activity_of(
+        h: &mut lune_ui::testing::UiHarness,
+        ui: &mut NativeUi,
+        layout: &Layout,
+        script: impl FnOnce(&mut lune_ui::testing::ScriptedInput),
+    ) -> Activity {
+        script(&mut h.input);
+        let mut out = Activity::default();
+        h.frame(|u| out = ui.activity(u, layout, true));
+        out
+    }
+
+    #[test]
+    fn i7_the_idle_views_hold_zones_are_neutral_only_while_idle_shows() {
+        let mut h = lune_ui::testing::UiHarness::new((1440.0, 900.0));
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0));
+        let mut ui = shell();
+        let zone = Rect::new(600.0, 400.0, 200.0, 100.0);
+        let (inside, outside) = ((650.0, 450.0), (300.0, 450.0));
+        ui.hold = vec![zone];
+        // The sheet shows: the stale zones count for nothing.
+        ui.last_mode = Mode::Browse;
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(inside.0, inside.1);
+        });
+        assert!(a.moved && !a.neutral, "{a:?}");
+        // Idle: a move, a press and a scroll in a zone are neutral (the lyrics scroll, the link or
+        // heart click is its own), outside they are a move and input.
+        ui.last_mode = Mode::Idle;
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(inside.0, inside.1)
+                .click(PointerButton::Primary)
+                .scroll_pixels(0.0, 10.0);
+        });
+        assert!(a.neutral && !a.moved && !a.input, "{a:?}");
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(outside.0, outside.1)
+                .click(PointerButton::Primary);
+        });
+        assert!(a.moved && a.input && !a.neutral, "{a:?}");
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(outside.0, outside.1).scroll_pixels(0.0, 10.0);
+        });
+        assert!(a.input, "{a:?}");
+    }
+
+    #[test]
+    fn i7_the_first_pointer_event_after_a_leave_is_the_re_entry() {
+        let mut h = lune_ui::testing::UiHarness::new((1440.0, 900.0));
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0));
+        let mut ui = shell();
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(300.0, 450.0);
+        });
+        assert!(!a.entered && !a.left, "{a:?}");
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_leave();
+        });
+        assert!(a.left && !a.entered, "{a:?}");
+        // Quiet frames while outside.
+        let a = activity_of(&mut h, &mut ui, &layout, |_| {});
+        assert!(!a.entered && !a.left, "{a:?}");
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(300.0, 450.0);
+        });
+        assert!(a.entered, "{a:?}");
+        let a = activity_of(&mut h, &mut ui, &layout, |i| {
+            i.pointer_to(310.0, 450.0);
+        });
+        assert!(!a.entered, "{a:?}");
+    }
+
+    #[test]
+    fn i7_a_title_click_is_a_toggle_unless_the_tour_runs() {
+        let mut h = lune_ui::testing::UiHarness::new((1440.0, 900.0));
+        let layout = Layout::new(Rect::new(0.0, 0.0, 1440.0, 900.0));
+        let mut ui = shell();
+        ui.title_toggle = true;
+        assert!(activity_of(&mut h, &mut ui, &layout, |_| {}).toggle);
+        assert!(!ui.title_toggle, "taken once");
+        assert!(!activity_of(&mut h, &mut ui, &layout, |_| {}).toggle);
+        ui.tour.start();
+        ui.title_toggle = true;
+        assert!(!activity_of(&mut h, &mut ui, &layout, |_| {}).toggle);
+    }
+
+    /// One frame of the title band over a window of 1440 x 900; returns the window commands and
+    /// whether the title was clicked.
+    fn band_frame(
+        h: &mut lune_ui::testing::UiHarness,
+        commands: &mut Vec<WindowCommand>,
+        target: Option<TitleTarget>,
+        script: impl FnOnce(&mut lune_ui::testing::ScriptedInput),
+    ) -> bool {
+        script(&mut h.input);
+        let chrome = Chrome {
+            drawn_caption: true,
+            title_inset: 0.0,
+        };
+        let mut clicked = false;
+        h.frame(|ui| {
+            clicked = window_controls(
+                ui,
+                Rect::new(0.0, 0.0, 1440.0, 900.0),
+                CAPTION_H,
+                chrome,
+                false,
+                commands,
+                target,
+            );
+        });
+        clicked
+    }
+
+    fn title_target() -> TitleTarget {
+        TitleTarget {
+            rect: Rect::new(600.0, 7.0, 240.0, 26.0),
+            tip: "Show library",
+            tint: [255, 255, 255, 20],
+        }
+    }
+
+    #[test]
+    fn i7_a_title_press_never_drags_and_its_click_reports_while_the_band_still_drags() {
+        let mut h = lune_ui::testing::UiHarness::new((1440.0, 900.0));
+        let mut commands = Vec::new();
+        let t = Some(title_target());
+        band_frame(&mut h, &mut commands, t, |i| {
+            i.pointer_to(700.0, 20.0);
+        });
+        band_frame(&mut h, &mut commands, t, |i| {
+            i.press(PointerButton::Primary);
+        });
+        let clicked = band_frame(&mut h, &mut commands, t, |i| {
+            i.release(PointerButton::Primary);
+        });
+        assert!(clicked, "a click on the title reports");
+        assert!(commands.is_empty(), "no drag from the title: {commands:?}");
+        // A press elsewhere in the band still drags the window.
+        band_frame(&mut h, &mut commands, t, |i| {
+            i.pointer_to(200.0, 20.0);
+        });
+        band_frame(&mut h, &mut commands, t, |i| {
+            i.press(PointerButton::Primary);
+        });
+        let clicked = band_frame(&mut h, &mut commands, t, |i| {
+            i.release(PointerButton::Primary);
+        });
+        assert!(!clicked);
+        assert_eq!(commands, vec![WindowCommand::DragMove]);
+    }
+
+    #[test]
+    fn i7_without_a_title_target_the_band_drags_everywhere_and_a_double_press_maximises() {
+        let mut h = lune_ui::testing::UiHarness::new((1440.0, 900.0));
+        let mut commands = Vec::new();
+        band_frame(&mut h, &mut commands, None, |i| {
+            i.pointer_to(700.0, 20.0);
+        });
+        let clicked = band_frame(&mut h, &mut commands, None, |i| {
+            i.press(PointerButton::Primary);
+        });
+        assert!(!clicked);
+        assert_eq!(commands, vec![WindowCommand::DragMove]);
+        band_frame(&mut h, &mut commands, None, |i| {
+            i.release(PointerButton::Primary);
+        });
+        // A double press elsewhere in the band, beside a title target.
+        let mut commands = Vec::new();
+        let t = Some(title_target());
+        band_frame(&mut h, &mut commands, t, |i| {
+            i.pointer_to(200.0, 20.0);
+        });
+        for _ in 0..2 {
+            band_frame(&mut h, &mut commands, t, |i| {
+                i.press(PointerButton::Primary);
+            });
+            band_frame(&mut h, &mut commands, t, |i| {
+                i.release(PointerButton::Primary);
+            });
+        }
+        assert_eq!(
+            commands.last(),
+            Some(&WindowCommand::ToggleMaximize),
+            "{commands:?}"
+        );
     }
 
     /// Draws one frame of a scrolling page the way the shell draws the sheet: inside

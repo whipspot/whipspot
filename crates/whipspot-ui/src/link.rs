@@ -104,6 +104,17 @@ pub(crate) fn over(pos: (f32, f32)) -> bool {
     RECTS.with(|r| r.borrow().iter().any(|r| r.contains(pos)))
 }
 
+/// How many links have been drawn so far this frame (the mark for [`rects_since`]).
+pub(crate) fn count() -> usize {
+    RECTS.with(|r| r.borrow().len())
+}
+
+/// The rects of the links drawn this frame after the first `n` (see [`count`]): the idle view's
+/// links are its hold zones.
+pub(crate) fn rects_since(n: usize) -> Vec<Rect> {
+    RECTS.with(|r| r.borrow().iter().skip(n).copied().collect())
+}
+
 /// The boxes (x, y, w, h in logical px) of the links drawn in the last frame.
 pub(crate) fn boxes() -> Vec<[f32; 4]> {
     RECTS.with(|r| r.borrow().iter().map(|r| [r.x, r.y, r.w, r.h]).collect())

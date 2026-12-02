@@ -403,6 +403,7 @@ impl DiagnosticsUi {
             self.chrome,
             self.maximized,
             &mut self.commands,
+            None,
         );
         let at = ui.time() + REPAINT;
         ui.request_repaint_at(at);
