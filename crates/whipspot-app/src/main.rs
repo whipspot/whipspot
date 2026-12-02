@@ -294,9 +294,13 @@ fn run(paths: Option<&AppPaths>, setup_installed: bool) -> anyhow::Result<()> {
         ctx.for_owner(SPOTIFY_ID),
         SpotifyOutput::Core,
     )
-    .with_quality(spotify_quality(quality))
-    .with_library_watch()
-    .with_playback_warmup();
+    .with_quality(spotify_quality(quality));
+    // The library cache goes before the watch, which reconciles it; with no directory root
+    // there is nowhere to keep it and the lists load from the network as before.
+    if let Some(paths) = paths {
+        spotify = spotify.with_library_cache(&paths.cache_dir);
+    }
+    let mut spotify = spotify.with_library_watch().with_playback_warmup();
     if let Some(device_id) = settings.ensure_connect_device_id().map(str::to_owned) {
         let host = gethostname::gethostname();
         spotify = spotify.with_connect(ConnectOptions {
