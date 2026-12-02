@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod auth;
 pub mod auth_flow;
 pub mod auth_manager;
+pub(crate) mod cache;
 pub mod connect;
 pub mod core_sink;
 pub mod events;

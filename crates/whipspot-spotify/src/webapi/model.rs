@@ -46,9 +46,9 @@ fn text(v: Option<&Value>) -> String {
 }
 
 /// Longest image URL kept (NetArt re-checks every URL; this is a prefilter).
-const MAX_IMAGE_URL_BYTES: usize = 2048;
+pub(crate) const MAX_IMAGE_URL_BYTES: usize = 2048;
 /// Largest image side kept as known; a bigger or non-integer value becomes unknown.
-const MAX_IMAGE_SIDE: u64 = 10_000;
+pub(crate) const MAX_IMAGE_SIDE: u64 = 10_000;
 
 fn image_side(v: Option<&Value>) -> Option<u32> {
     v.and_then(Value::as_u64)
@@ -588,7 +588,7 @@ pub struct Fingerprint {
 pub type PlaylistStamp = (String, String);
 
 /// Longest stamp kept (a `snapshot_id` is about 60 characters).
-const MAX_STAMP_CHARS: usize = 128;
+pub(crate) const MAX_STAMP_CHARS: usize = 128;
 
 fn stamp(v: Option<&Value>) -> String {
     v.and_then(Value::as_str)
