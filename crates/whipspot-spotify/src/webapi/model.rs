@@ -240,6 +240,47 @@ pub fn parse_search_page(resp: &Value, offset: u32) -> Result<TrackPage, Unexpec
     Ok(r)
 }
 
+/// Parse `/search?type=album`: the page is the response's `albums` object, entries are album
+/// objects. An entry that is null or has a bad id is skipped and counted, and so is an album
+/// that already appeared on the page. Paging stops at [`SEARCH_MAX_ROWS`].
+pub fn parse_search_albums(resp: &Value, offset: u32) -> Result<AlbumPage, UnexpectedShape> {
+    let page = resp.get("albums").ok_or(UnexpectedShape)?;
+    let Frame {
+        entries,
+        next_offset,
+        total,
+        ..
+    } = page_frame(page, offset)?;
+    let mut items: Vec<Album> = Vec::new();
+    let mut skipped = 0u32;
+    for e in entries {
+        match parse_album(e) {
+            Some(a) if !items.iter().any(|x| x.uri == a.uri) => items.push(a),
+            _ => skipped += 1,
+        }
+    }
+    Ok(AlbumPage {
+        items,
+        skipped,
+        next_offset: next_offset.filter(|n| *n < SEARCH_MAX_ROWS),
+        total,
+    })
+}
+
+/// Parse `/search?type=playlist`: the page is the response's `playlists` object. Spotify sends
+/// null entries in it; they are skipped and counted, like entries with a bad id. Readability is
+/// predicted for the user `me` (see [`predict_readable`]). Paging stops at [`SEARCH_MAX_ROWS`].
+pub fn parse_search_playlists(
+    resp: &Value,
+    offset: u32,
+    me: &str,
+) -> Result<PlaylistPage, UnexpectedShape> {
+    let page = resp.get("playlists").ok_or(UnexpectedShape)?;
+    let mut r = parse_playlist_page(page, offset, me)?;
+    r.next_offset = r.next_offset.filter(|n| *n < SEARCH_MAX_ROWS);
+    Ok(r)
+}
+
 fn parse_tracks(
     page: &Value,
     offset: u32,
@@ -901,6 +942,60 @@ mod tests {
         assert_eq!(
             (r.next_offset, r.truncated, r.total),
             (Some(10), false, Some(4000))
+        );
+    }
+
+    #[test]
+    fn album_search_skips_null_and_bad_entries_and_stops_at_spotifys_limit() {
+        assert!(parse_search_albums(&json!({"tracks": {"items": []}}), 0).is_err());
+        assert!(parse_search_albums(&json!({"albums": {"total": 1}}), 0).is_err());
+        // An album without images, a null entry, a bad id, a repeat.
+        let bare = json!({"id": A, "name": "Bare", "total_tracks": 3, "album_type": "album",
+            "release_date": "1999-05-01", "artists": [{"name": "Ar"}]});
+        let resp = json!({"albums": {"items": [bare.clone(), null, {"id": "short"}, bare],
+            "total": 4, "next": null}});
+        let r = parse_search_albums(&resp, 0).unwrap();
+        assert_eq!(
+            (r.items.len(), r.skipped, r.next_offset, r.total),
+            (1, 3, None, Some(4))
+        );
+        assert_eq!(r.items[0].uri, format!("spotify:album:{A}"));
+        assert!(r.items[0].images.is_empty());
+        assert_eq!(
+            (r.items[0].artist.as_str(), r.items[0].year),
+            ("Ar", Some(1999))
+        );
+        // `next` set: the next offset is the one computed here; the 1000 row cap ends paging.
+        let entries: Vec<Value> = (0..10).map(|_| json!({"id": A, "name": "x"})).collect();
+        let more = json!({"albums": {"items": entries, "total": 4000, "next": "https://x"}});
+        assert_eq!(parse_search_albums(&more, 0).unwrap().next_offset, Some(10));
+        assert_eq!(parse_search_albums(&more, 990).unwrap().next_offset, None);
+    }
+
+    #[test]
+    fn playlist_search_skips_null_entries_predicts_readability_and_stops_at_the_limit() {
+        assert!(parse_search_playlists(&json!({"tracks": {"items": []}}), 0, "me").is_err());
+        let own = json!({"id": A, "name": "Mine", "owner": {"id": "me"}, "collaborative": false,
+            "tracks": {"total": 7}, "images": []});
+        let theirs = json!({"id": B, "name": "Theirs", "owner": {"id": "other"},
+            "collaborative": false});
+        let resp = json!({"playlists": {"items": [own, null, theirs, {"id": "short"}],
+            "total": 4, "next": "https://x"}});
+        let r = parse_search_playlists(&resp, 0, "me").unwrap();
+        assert_eq!(
+            (r.items.len(), r.skipped, r.next_offset, r.total),
+            (2, 2, Some(4), Some(4))
+        );
+        assert_eq!(
+            (r.items[0].readable, r.items[0].track_count),
+            (Readable::Readable, Some(7))
+        );
+        assert_eq!(r.items[1].readable, Readable::Unreadable);
+        assert_eq!(
+            parse_search_playlists(&resp, 996, "me")
+                .unwrap()
+                .next_offset,
+            None
         );
     }
 

@@ -731,6 +731,89 @@ async fn albums_album_tracks_and_search_request_shapes() {
 }
 
 #[tokio::test]
+async fn album_and_playlist_search_request_shapes() {
+    let album = json!({"id": A, "name": "Al", "total_tracks": 2, "artists": [{"name": "Ar"}]});
+    let albums = json!({"albums": {"items": [album, null], "total": 2, "next": null}});
+    let playlist = json!({"id": PL, "name": "Pl", "owner": {"id": "me"}, "collaborative": false});
+    let playlists = json!({"playlists": {"items": [null, playlist], "total": 2, "next": null}});
+    let r = rig(vec![ok(albums), ok(json!({"id": "me"})), ok(playlists)]);
+    let a = r.api.search_albums("  a b&c é  ", 20).await.unwrap();
+    assert_eq!((a.items.len(), a.skipped, a.next_offset), (1, 1, None));
+    let p = r.api.search_playlists("mix", 0).await.unwrap();
+    assert_eq!((p.items.len(), p.skipped), (1, 1));
+    assert_eq!(p.items[0].readable, Readable::Readable);
+    // Trimmed, percent-encoded, 10 per page; the playlist search reads the user first.
+    assert_eq!(
+        r.mock.lines(),
+        [
+            "GET /search?type=album&q=a+b%26c+%C3%A9&limit=10&offset=20 HTTP/1.1".to_owned(),
+            "GET /me HTTP/1.1".to_owned(),
+            "GET /search?type=playlist&q=mix&limit=10&offset=0 HTTP/1.1".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn album_and_playlist_search_validate_like_track_search_and_share_the_gate() {
+    let r = rig(vec![too_many(Some("12")), ok(json!({}))]);
+    for q in ["", "  ", "a\nb", &"x".repeat(MAX_TEXT_CHARS + 1)] {
+        assert_eq!(
+            r.api.search_albums(q, 0).await,
+            Err(Error::InvalidQuery),
+            "{q:?}"
+        );
+        assert_eq!(
+            r.api.search_playlists(q, 0).await,
+            Err(Error::InvalidQuery),
+            "{q:?}"
+        );
+    }
+    assert_eq!(
+        r.api.search_albums("ok", SEARCH_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(
+        r.api.search_playlists("ok", SEARCH_MAX_ROWS).await,
+        Err(Error::InvalidOffset)
+    );
+    assert_eq!(r.mock.count(), 0, "nothing was sent");
+    // A 429 on one search closes the gate for the others.
+    assert!(matches!(
+        r.api.search_albums("ok", 0).await,
+        Err(Error::RateLimited {
+            retry_after_secs: 12
+        })
+    ));
+    assert!(matches!(
+        r.api.search_tracks("ok", 0).await,
+        Err(Error::RateLimited { .. })
+    ));
+    assert!(matches!(
+        r.api.search_playlists("ok", 0).await,
+        Err(Error::RateLimited { .. })
+    ));
+    assert_eq!(r.mock.count(), 1);
+}
+
+#[tokio::test]
+async fn album_and_playlist_search_403_and_wrong_pages_are_typed_errors() {
+    // The albums search answers with a tracks page, the playlists search is refused.
+    let r = rig(vec![
+        ok(json!({"tracks": {"items": []}})),
+        ok(json!({"id": "me"})),
+        status(403),
+    ]);
+    assert_eq!(
+        r.api.search_albums("ok", 0).await,
+        Err(Error::UnexpectedShape)
+    );
+    assert_eq!(
+        r.api.search_playlists("ok", 0).await,
+        Err(Error::AccessDenied)
+    );
+}
+
+#[tokio::test]
 async fn new_endpoints_validate_locally_and_go_through_the_gate() {
     let r = rig(vec![too_many(Some("12")), ok(json!({}))]);
     for q in ["", "  ", "a\nb", &"x".repeat(MAX_TEXT_CHARS + 1)] {

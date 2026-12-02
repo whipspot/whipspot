@@ -299,8 +299,8 @@ impl Provider for SpotifyProvider {
                 likes: true,
                 explore: true,
                 save_albums: true,
-                search_albums: false,
-                search_playlists: false,
+                search_albums: true,
+                search_playlists: true,
             },
             auth_steps,
         }
@@ -481,7 +481,7 @@ mod tests {
         let json = serde_json::to_string(&rig().p.info()).unwrap();
         assert_eq!(
             json,
-            r#"{"id":"spotify","name":"Spotify","glyph":"stream","caps":{"library":true,"pcmTap":true,"eq":true,"search":true,"likes":true,"explore":true,"saveAlbums":true},"authSteps":[{"id":"playback","label":"Playback","inputs":[],"hint":{"text":"Playing music needs a Spotify Premium login."}},{"id":"web","label":"Library","inputs":[{"name":"clientId","label":"Client ID","pattern":"^[0-9a-fA-F]{32}$","format":"32 hex characters","maxLen":32}],"hint":{"text":"Browsing your playlists needs your own Spotify app. Create one in the Spotify developer dashboard (the app owner needs Premium) and add this redirect URI:","copy":"http://127.0.0.1:8899/callback"}}]}"#
+            r#"{"id":"spotify","name":"Spotify","glyph":"stream","caps":{"library":true,"pcmTap":true,"eq":true,"search":true,"likes":true,"explore":true,"saveAlbums":true,"searchAlbums":true,"searchPlaylists":true},"authSteps":[{"id":"playback","label":"Playback","inputs":[],"hint":{"text":"Playing music needs a Spotify Premium login."}},{"id":"web","label":"Library","inputs":[{"name":"clientId","label":"Client ID","pattern":"^[0-9a-fA-F]{32}$","format":"32 hex characters","maxLen":32}],"hint":{"text":"Browsing your playlists needs your own Spotify app. Create one in the Spotify developer dashboard (the app owner needs Premium) and add this redirect URI:","copy":"http://127.0.0.1:8899/callback"}}]}"#
         );
         assert!(rig().p.library().is_some());
         assert_eq!(rig().p.image_hosts(), ["scdn.co", "spotifycdn.com"]);

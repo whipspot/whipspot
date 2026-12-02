@@ -349,26 +349,37 @@ impl WebApi {
 
     /// One page of track search results. The text is trimmed and validated, then percent-encoded.
     pub async fn search_tracks(&self, query: &str, offset: u32) -> Result<TrackPage, Error> {
-        let q = query.trim();
-        if q.is_empty() || q.chars().count() > MAX_TEXT_CHARS || q.chars().any(char::is_control) {
-            return Err(Error::InvalidQuery);
-        }
-        if offset >= SEARCH_MAX_ROWS {
-            return Err(Error::InvalidOffset);
-        }
-        self.search_page(q, offset).await
+        let q = checked_search(query, offset)?;
+        let v = self.search_request("track", q, offset).await?;
+        model::parse_search_page(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
     }
 
-    /// The search request itself; `q` is already checked by the caller.
-    async fn search_page(&self, q: &str, offset: u32) -> Result<TrackPage, Error> {
+    /// One page of album search results, validated and capped like [`Self::search_tracks`].
+    pub async fn search_albums(&self, query: &str, offset: u32) -> Result<AlbumPage, Error> {
+        let q = checked_search(query, offset)?;
+        let v = self.search_request("album", q, offset).await?;
+        model::parse_search_albums(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
+    }
+
+    /// One page of playlist search results, validated and capped like [`Self::search_tracks`].
+    /// Whether the login can open a result is predicted from its owner, as for the user's own
+    /// playlists.
+    pub async fn search_playlists(&self, query: &str, offset: u32) -> Result<PlaylistPage, Error> {
+        let q = checked_search(query, offset)?;
+        let me = self.me().await?;
+        let v = self.search_request("playlist", q, offset).await?;
+        model::parse_search_playlists(&v, offset, &me)
+            .map_err(|UnexpectedShape| Error::UnexpectedShape)
+    }
+
+    /// The search request itself; `q` is already checked by the caller, `kind` is a fixed word.
+    async fn search_request(&self, kind: &str, q: &str, offset: u32) -> Result<Value, Error> {
         let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-        let v = self
-            .get(
-                &format!("/search?type=track&q={enc}&limit={SEARCH_PAGE_SIZE}&offset={offset}"),
-                Forbidden::AccessDenied,
-            )
-            .await?;
-        model::parse_search_page(&v, offset).map_err(|UnexpectedShape| Error::UnexpectedShape)
+        self.get(
+            &format!("/search?type={kind}&q={enc}&limit={SEARCH_PAGE_SIZE}&offset={offset}"),
+            Forbidden::AccessDenied,
+        )
+        .await
     }
 
     /// An artist page: the header (`/artists/{id}`), the first page of all their releases and the
@@ -677,6 +688,19 @@ enum Forbidden {
 /// A validated `spotify:track:<id>` or `spotify:album:<id>` percent-encoded for a query value (`:` becomes `%3A`).
 fn encode_uri(uri: &str) -> String {
     url::form_urlencoded::byte_serialize(uri.as_bytes()).collect()
+}
+
+/// A search text and offset every search kind shares: the text is trimmed, non-empty, at most
+/// [`MAX_TEXT_CHARS`] long and has no control character; the offset is under what Spotify serves.
+fn checked_search(query: &str, offset: u32) -> Result<&str, Error> {
+    let q = query.trim();
+    if q.is_empty() || q.chars().count() > MAX_TEXT_CHARS || q.chars().any(char::is_control) {
+        return Err(Error::InvalidQuery);
+    }
+    if offset >= SEARCH_MAX_ROWS {
+        return Err(Error::InvalidOffset);
+    }
+    Ok(q)
 }
 
 fn check_offset(offset: u32) -> Result<(), Error> {
