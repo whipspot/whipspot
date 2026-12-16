@@ -202,6 +202,20 @@ pub struct Force {
     /// A right-click menu held open (D11): on the third row of the Liked list, or on the second
     /// card of the Albums grid.
     pub menu: Option<MenuDemo>,
+    /// The track lists' filter shows a typed text and the "Searching N of M songs" note while
+    /// the list is complete (the real note needs a list whose pages are still coming).
+    pub filter_note: Option<FilterNoteDemo>,
+}
+
+/// The filter text and note a dump holds on the track lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterNoteDemo {
+    /// The typed filter.
+    pub text: &'static str,
+    /// The songs the note says are loaded.
+    pub loaded: usize,
+    /// The list's size the note says.
+    pub total: u32,
 }
 
 /// The right-click menu a dump holds open.

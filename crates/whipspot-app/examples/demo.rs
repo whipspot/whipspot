@@ -149,8 +149,8 @@ use whipspot_ui::skin::{
 use whipspot_ui::theme::ThemeId;
 use whipspot_ui::tray::{TrayMenu, icon_rgba};
 use whipspot_ui::{
-    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, MenuDemo, Mode, NativeUi, QueueDrag,
-    Route, SearchKind, Tab, UiPrefs,
+    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, FilterNoteDemo, Force, Hover, MenuDemo, Mode,
+    NativeUi, QueueDrag, Route, SearchKind, Tab, UiPrefs,
 };
 
 const SMOKE_FRAMES: u32 = 60;
@@ -605,6 +605,8 @@ struct Shot {
     search_kind: Option<SearchKind>,
     /// A right-click menu held open.
     menu: Option<MenuDemo>,
+    /// The track lists' filter holds a text and the "Searching N of M songs" note.
+    filter_note: Option<FilterNoteDemo>,
     size: (u32, u32),
     scale: f32,
 }
@@ -646,6 +648,7 @@ impl Shot {
             search_kinds: false,
             search_kind: None,
             menu: None,
+            filter_note: None,
             size: DUMP_SIZE,
             scale: 1.0,
         }
@@ -810,6 +813,24 @@ fn shots() -> Vec<Shot> {
         Shot {
             menu: Some(MenuDemo::Card),
             ..Shot::new("c-card-menu@1x", c, Route::Albums)
+        },
+        // The filter's note while the rest of a long list is still loading (D8).
+        Shot {
+            filter_note: Some(FilterNoteDemo {
+                text: "Glass",
+                loaded: 150,
+                total: 400,
+            }),
+            ..Shot::new("c-filter-note@1x", c, Route::Liked)
+        },
+        Shot {
+            filter_note: Some(FilterNoteDemo {
+                text: "Glass",
+                loaded: 150,
+                total: 400,
+            }),
+            size: MIN_DUMP_SIZE,
+            ..Shot::new("c-filter-note-min@1x", c, Route::Liked)
         },
         // The Search page's chips (D10): the demo provider also searches albums and playlists.
         Shot {
@@ -1267,6 +1288,7 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
         group: shot.group,
         search_kind: shot.search_kind,
         menu: shot.menu,
+        filter_note: shot.filter_note,
     };
     let mut script = script_for(shot, &handle, force)?;
     script

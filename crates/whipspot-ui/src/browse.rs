@@ -34,7 +34,7 @@ use crate::settings::{SettingsOut, SettingsPane, SettingsView};
 use crate::theme::Look;
 use crate::topbar::{Switch, TopBar, TopState};
 use crate::tracks::{Form, TrackTable, note, play_from, play_visible};
-use crate::{Force, Hover, MenuDemo};
+use crate::{FilterNoteDemo, Force, Hover, MenuDemo};
 
 /// Most uris of a loaded page the like book is asked about per frame (the book itself sends at
 /// most this many per action).
@@ -90,6 +90,8 @@ pub struct Browse {
     filter: String,
     filter_for: Option<Route>,
     filter_focused: bool,
+    /// The demo's forced filter text and note (`Force::filter_note`); `None` outside the demo.
+    demo_note: Option<FilterNoteDemo>,
     /// How much of the list on show the like book has been told about.
     feed: Feed,
     /// The track page's visible rows, kept while nothing they depend on changes (M5-F6).
@@ -148,6 +150,7 @@ impl Browse {
             filter: String::new(),
             filter_for: None,
             filter_focused: false,
+            demo_note: None,
             feed: Feed::default(),
             visible: FilterCache::default(),
             shown: None,
@@ -641,6 +644,7 @@ impl Browse {
                 {
                     self.search_kind = kind;
                 }
+                self.demo_note = force.filter_note;
                 self.tracks(ui, (sheet, c), route, on, covers, likes);
                 if force.menu == Some(MenuDemo::Track) && self.menu.is_none() {
                     self.force_track_menu(route, on);
@@ -1010,6 +1014,9 @@ impl Browse {
         if self.filter_for.as_ref() != Some(route) {
             self.filter.clear();
             self.filter_for = Some(route.clone());
+            if let Some(d) = self.demo_note {
+                self.filter = d.text.to_owned();
+            }
         }
         // A search whose provider also finds albums and playlists has chips (D10): the kind on
         // show is one of them, and the grids replace the track page.
@@ -1130,7 +1137,10 @@ impl Browse {
         // A typed filter pages the list to its end, so it matches songs not yet loaded (D8).
         if shown
             && kind.is_some_and(ListKind::filter_pages)
-            && let Some(note) = pages::filter_note(&self.filter, slot)
+            && let Some(note) = pages::filter_note(&self.filter, slot).or_else(|| {
+                self.demo_note
+                    .map(|d| pages::searching_text(d.loaded, Some(d.total)))
+            })
         {
             pages::draw_filter_note(ui, geo.filter, geo.table.right(), look, &note);
         }
