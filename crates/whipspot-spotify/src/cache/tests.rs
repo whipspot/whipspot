@@ -730,6 +730,88 @@ async fn an_unlike_during_a_reload_walks_it_again() {
     assert_eq!(r.file_uris().unwrap(), r.server.uris());
 }
 
+// F7 (a): a like of a new song only shifts rows down, so the reload keeps its walk.
+#[tokio::test]
+async fn a_like_during_a_reload_does_not_walk_it_again() {
+    let mut r = rig(120);
+    r.filled().await;
+    let before = r.tracks_requests();
+    r.server.unlike(30);
+    // The head sync is request +1, the reload's pages +2 (offset 0) and +3 (offset 50).
+    let (reached, go) = pause_at(&r.server, before + 3);
+    assert_eq!(r.cache.head_sync(None, true).await, Ok(false));
+    wait(reached).await;
+    r.server.like(900);
+    r.cache.after_set_liked(&uri(900), true).await;
+    go.send(()).unwrap();
+    r.cache.settle().await;
+    // One walk (3 pages) and the head sync that adds the like (1 page): nothing more.
+    assert_eq!(r.tracks_requests(), before + 1 + 3 + 1);
+    let (uris, _) = r.page_all().await;
+    assert_eq!(uris, r.server.uris());
+    assert_eq!(uris.len(), 120);
+    assert_eq!(r.tracks_requests(), before + 1 + 3 + 1, "served from cache");
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+}
+
+// F7 (c): a like that lands before the reload reads page 0 is in the walk's rows already, so the
+// total is not cut for it: the file's total stays the server's and a check with its stamp is quiet.
+#[tokio::test]
+async fn a_like_before_page_zero_is_read_leaves_the_total_whole() {
+    let mut r = rig(120);
+    r.filled().await;
+    let before = r.tracks_requests();
+    r.server.unlike(30);
+    // The head sync is request +1; the reload's page 0 is +2.
+    let (reached, go) = pause_at(&r.server, before + 2);
+    assert_eq!(r.cache.head_sync(None, true).await, Ok(false));
+    wait(reached).await;
+    r.server.like(900);
+    r.cache.after_set_liked(&uri(900), true).await;
+    go.send(()).unwrap();
+    r.cache.settle().await;
+    // One walk (3 pages) and the head sync after it (1 page): nothing more.
+    assert_eq!(r.tracks_requests(), before + 1 + 3 + 1);
+    let e = Store::new(r.folder()).load(&Key::Liked).unwrap();
+    let Rows::Tracks(rows) = &e.rows else {
+        panic!("tracks")
+    };
+    assert_eq!(e.total, 120, "the server's count");
+    assert_eq!(rows.len(), 120);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+    // A check with the server's own stamp finds nothing to do and sends nothing.
+    let want = (120, rows[0].added_at.clone());
+    let requests = r.tracks_requests();
+    assert!(
+        !r.cache
+            .reconcile_liked(r.cache.generation(), want, true)
+            .await
+    );
+    r.cache.settle().await;
+    assert_eq!(r.tracks_requests(), requests);
+}
+
+// F7 (b): liking a song already listed moves it up and shifts the rows after it: walk again.
+#[tokio::test]
+async fn a_re_like_during_a_reload_walks_it_again() {
+    let mut r = rig(120);
+    r.filled().await;
+    let before = r.tracks_requests();
+    r.server.unlike(30);
+    let (reached, go) = pause_at(&r.server, before + 3);
+    assert_eq!(r.cache.head_sync(None, true).await, Ok(false));
+    wait(reached).await;
+    r.server.like(10);
+    r.cache.after_set_liked(&uri(10), true).await;
+    go.send(()).unwrap();
+    r.cache.settle().await;
+    assert!(r.tracks_requests() >= before + 1 + 3 + 3, "a second walk");
+    let (uris, _) = r.page_all().await;
+    assert_eq!(uris, r.server.uris());
+    assert_eq!(uris.len(), 119);
+    assert_eq!(r.file_uris().unwrap(), r.server.uris());
+}
+
 // F1 (b)
 #[tokio::test]
 async fn a_like_while_a_fill_stopped_walks_the_list_again() {

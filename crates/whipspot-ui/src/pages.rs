@@ -530,11 +530,15 @@ pub fn filter_note<T>(filter: &str, slot: &Slot<T>) -> Option<String> {
     if filter.trim().is_empty() || !slot.has_more() || slot.failed() {
         return None;
     }
-    let n = slot.items().len();
-    Some(match slot.total() {
+    Some(searching_text(slot.items().len(), slot.total()))
+}
+
+/// The text of [`filter_note`] for `n` loaded songs and the list's `total` when known.
+pub fn searching_text(n: usize, total: Option<u32>) -> String {
+    match total {
         Some(total) if total as usize >= n => format!("Searching {n} of {total} songs\u{2026}"),
         _ => format!("Searching {n} songs\u{2026}"),
-    })
+    }
 }
 
 /// Draws [`filter_note`]'s `note` to the right of the filter bar `bar`, as far as `right`.

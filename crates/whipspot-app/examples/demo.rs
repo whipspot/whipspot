@@ -149,8 +149,8 @@ use whipspot_ui::skin::{
 use whipspot_ui::theme::ThemeId;
 use whipspot_ui::tray::{TrayMenu, icon_rgba};
 use whipspot_ui::{
-    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, Force, Hover, MenuDemo, Mode, NativeUi, QueueDrag,
-    Route, SearchKind, Tab, UiPrefs,
+    DIAGNOSTICS_KEY, DiagnosticsUi, EqMeters, FilterNoteDemo, Force, Hover, MenuDemo, Mode,
+    NativeUi, QueueDrag, Route, SearchKind, Tab, UiPrefs,
 };
 
 const SMOKE_FRAMES: u32 = 60;
@@ -605,6 +605,8 @@ struct Shot {
     search_kind: Option<SearchKind>,
     /// A right-click menu held open.
     menu: Option<MenuDemo>,
+    /// The track lists' filter holds a text and the "Searching N of M songs" note.
+    filter_note: Option<FilterNoteDemo>,
     size: (u32, u32),
     scale: f32,
 }
@@ -646,6 +648,7 @@ impl Shot {
             search_kinds: false,
             search_kind: None,
             menu: None,
+            filter_note: None,
             size: DUMP_SIZE,
             scale: 1.0,
         }
@@ -810,6 +813,24 @@ fn shots() -> Vec<Shot> {
         Shot {
             menu: Some(MenuDemo::Card),
             ..Shot::new("c-card-menu@1x", c, Route::Albums)
+        },
+        // The filter's note while the rest of a long list is still loading (D8).
+        Shot {
+            filter_note: Some(FilterNoteDemo {
+                text: "Glass",
+                loaded: 150,
+                total: 400,
+            }),
+            ..Shot::new("c-filter-note@1x", c, Route::Liked)
+        },
+        Shot {
+            filter_note: Some(FilterNoteDemo {
+                text: "Glass",
+                loaded: 150,
+                total: 400,
+            }),
+            size: MIN_DUMP_SIZE,
+            ..Shot::new("c-filter-note-min@1x", c, Route::Liked)
         },
         // The Search page's chips (D10): the demo provider also searches albums and playlists.
         Shot {
@@ -1267,6 +1288,7 @@ fn capture(rt: &tokio::runtime::Runtime, shot: &Shot, path: &Path) -> anyhow::Re
         group: shot.group,
         search_kind: shot.search_kind,
         menu: shot.menu,
+        filter_note: shot.filter_note,
     };
     let mut script = script_for(shot, &handle, force)?;
     script
@@ -1471,6 +1493,59 @@ fn check_idle_rest(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
             script.view.mode()
         );
     }
+    Ok(())
+}
+
+/// The real idle path, unforced: a click on an artist or album link in the idle view opens its
+/// page (the view comes back to browse and the page is drawn). Nothing is saved.
+fn check_idle_link(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    let handle = player(rt, Setup::new(true))?;
+    let mut shot = Shot::new("idle-link", ThemeId::C, Route::Albums);
+    shot.size = MIN_DUMP_SIZE;
+    let mut script = script_for(&shot, &handle, Force::default())?;
+    script.view.trace_page_boxes(true);
+    script.frames(4)?;
+    script.wait_playing();
+    script.step(vec![Event::PointerMoved {
+        pos: (400.0, 200.0),
+    }])?;
+    script.step(vec![Event::PointerLeft])?;
+    for _ in 0..8 {
+        script.dumper.step(
+            &mut script.view,
+            &handle,
+            Vec::new(),
+            Duration::from_millis(500),
+        )?;
+    }
+    script.settle(false)?;
+    anyhow::ensure!(
+        script.view.mode() == Mode::Idle,
+        "the view did not go idle after the pointer left"
+    );
+    let Some(link) = script.view.link_boxes().first().copied() else {
+        bail!("the idle view drew no artist or album link");
+    };
+    let pos = (link[0] + link[2] / 2.0, link[1] + link[3] / 2.0);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: lune_ui::input::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::default(),
+    };
+    script.step(vec![Event::PointerMoved { pos }])?;
+    script.step(vec![button(true)])?;
+    script.step(vec![button(false)])?;
+    script.frames(6)?;
+    anyhow::ensure!(
+        script.view.mode() == Mode::Browse,
+        "a click on a link in the idle view did not bring the library back"
+    );
+    let window = (shot.size.0 as f32, shot.size.1 as f32);
+    anyhow::ensure!(
+        !script.view.page_boxes(window).0.is_empty(),
+        "a click on a link in the idle view did not open its page"
+    );
     Ok(())
 }
 
@@ -3093,10 +3168,14 @@ fn run() -> anyhow::Result<()> {
                 if "tray-menu-update@1x".contains(&part) {
                     dump_tray_update(&rt, &dir)?;
                 }
+                if "idle-link".contains(&part) {
+                    check_idle_link(&rt)?;
+                }
                 return Ok(());
             }
             check_idle_path(&rt)?;
             check_idle_rest(&rt)?;
+            check_idle_link(&rt)?;
             for shot in shots() {
                 capture(&rt, &shot, &dir.join(format!("{}.png", shot.name)))?;
             }

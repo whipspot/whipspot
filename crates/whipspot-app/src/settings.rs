@@ -416,8 +416,6 @@ impl Settings {
     }
 }
 
-/// Reads the balance as a wide integer so a value outside `i8` (such as 250) clamps to
-/// `-100..=100` instead of failing the whole file.
 /// What `tour_version` holds after a load that found no such key; [`Settings::normalise`] turns it
 /// into 1 or 0 by `tour_seen` (it cannot be known while the struct is being read).
 const TOUR_VERSION_MISSING: u32 = u32::MAX;
@@ -426,6 +424,8 @@ fn tour_version_missing() -> u32 {
     TOUR_VERSION_MISSING
 }
 
+/// Reads the balance as a wide integer so a value outside `i8` (such as 250) clamps to
+/// `-100..=100` instead of failing the whole file.
 fn clamped_balance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
     let v = i64::deserialize(d)?;
     Ok(v.clamp(-i64::from(MAX_BALANCE), i64::from(MAX_BALANCE)) as i8)

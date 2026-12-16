@@ -12,8 +12,10 @@
 //!   agree; anything else starts a full reload in the background, the old rows serving until it
 //!   installs.
 //! * An in-app unlike removes the row locally; an in-app like runs a head sync. Neither waits for
-//!   a running walk: an unlike made during one is applied to its result, a like makes a head sync
-//!   follow it.
+//!   a running walk: an unlike made during one (or a re-like of a row already listed, which moves
+//!   rows up too) makes the walk run again; a like of a new song does not (it only shifts rows
+//!   down, which the dedup absorbs): the walk installs with its total minus those likes, and a
+//!   head sync follows it and adds them.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -51,6 +53,9 @@ pub(super) struct LikedState {
     /// A like or unlike was made in the app while a sync or reload ran: its result is
     /// discarded (the list it read may have shifted under it).
     dirty: bool,
+    /// The uris of songs not in the list liked in the app while a walk or sync ran. A reload
+    /// keeps its result past them (see [`LibraryCache::install_liked`]); a head sync does not.
+    liked_during: Vec<String>,
     /// Bumped whenever the prefix is dropped, so a page fetched for the old one is not added.
     prefix_epoch: u64,
     /// A like was made in the app: a head sync follows as soon as a complete list exists and
@@ -172,6 +177,7 @@ impl<'a> SyncGuard<'a> {
         if cache.generation() == g0 {
             st.liked.syncing = true;
             st.liked.dirty = false;
+            st.liked.liked_during.clear();
         }
         SyncGuard { cache, g0 }
     }
@@ -388,7 +394,7 @@ impl LibraryCache {
                         "spotify cache: liked filled from network ({} rows, {fetched} pages)",
                         rows(&entry).len()
                     );
-                    self.install_liked(g0, entry, false);
+                    self.install_liked(g0, entry, false, false);
                     break;
                 };
                 if next > 0 || fetched > 0 {
@@ -426,16 +432,40 @@ impl LibraryCache {
     /// Swaps in a complete list and writes it, unless a clear came first or (for a sync or a
     /// reload) a like or unlike in the app made the walk's result suspect. `notify`: a list that
     /// replaced an older one sends one `LibraryChanged`.
-    fn install_liked(self: &Arc<Self>, g0: u64, entry: Entry, notify: bool) -> Installed {
+    /// `walk`: the entry is a whole walk from offset 0 (a reload); likes of new songs made during
+    /// it left them out of the rows (unless they landed before page 0) but not out of the total
+    /// its last page read, so the total drops by the ones missing and the head sync that follows
+    /// finds them and agrees.
+    fn install_liked(
+        self: &Arc<Self>,
+        g0: u64,
+        mut entry: Entry,
+        notify: bool,
+        walk: bool,
+    ) -> Installed {
         let replaced = {
             let mut st = self.lock();
             if self.generation() != g0 {
                 return Installed::Stale;
             }
             let l = &mut st.liked;
-            if l.syncing && l.dirty {
+            if l.syncing && (l.dirty || (!l.liked_during.is_empty() && !walk)) {
                 log::info!("spotify cache: liked changed in the app during a sync, walking again");
                 return Installed::Dirty;
+            }
+            if l.syncing && walk {
+                // Only a like page 0 had not read yet is missing from the rows; one that landed
+                // before it is in them, and the total counts it already.
+                let listed: HashSet<&str> =
+                    rows(&entry).iter().map(|r| r.track.uri.as_str()).collect();
+                let missing = l
+                    .liked_during
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|u| !listed.contains(u))
+                    .collect::<HashSet<_>>()
+                    .len();
+                entry.total = entry.total.saturating_sub(count(missing));
             }
             let replaced = l.entry.is_some();
             l.entry = Some(Arc::new(entry));
@@ -481,7 +511,7 @@ impl LibraryCache {
                     "spotify cache: liked reloaded from network ({} rows)",
                     rows.len()
                 );
-                again = self.install_liked(g0, liked_entry(account, rows, total), true)
+                again = self.install_liked(g0, liked_entry(account, rows, total), true, true)
                     == Installed::Dirty;
             }
         }
@@ -635,7 +665,7 @@ impl LibraryCache {
         // The oldest rows drop off past the cap, as an API walk would stop there.
         merged.truncate(LIBRARY_MAX_ROWS as usize);
         log::info!("spotify cache: liked head sync added {} rows", fresh.len());
-        match self.install_liked(g0, liked_entry(account, merged, count_now), notify) {
+        match self.install_liked(g0, liked_entry(account, merged, count_now), notify, false) {
             Installed::Yes => Ok(true),
             Installed::Dirty => {
                 self.lock().liked.resync = true;
@@ -755,9 +785,14 @@ impl LibraryCache {
             let l = &mut st.liked;
             match l.entry.clone() {
                 Some(e) => {
-                    // A running sync or reload read a list that may have shifted under it.
+                    // A running sync or reload read a list that may have shifted under it. A
+                    // like of a new song only shifts rows down: counted, not dirty.
                     if l.syncing {
-                        l.dirty = true;
+                        if liked && !rows(&e).iter().any(|r| r.track.uri == uri) {
+                            l.liked_during.push(uri.to_owned());
+                        } else {
+                            l.dirty = true;
+                        }
                         l.resync = true;
                     }
                     // Set before `try_lock` below, so a walk ending meanwhile cannot miss it.

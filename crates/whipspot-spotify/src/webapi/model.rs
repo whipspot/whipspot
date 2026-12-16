@@ -717,31 +717,6 @@ fn stamp(v: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
-/// One page of `/me/playlists` reduced to `(id, snapshot_id)` pairs, and the offset of the next
-/// page if there is one. Same page rules as [`parse_playlist_page`]; an entry whose id is not a
-/// Spotify id is skipped.
-pub fn parse_playlist_stamps(
-    page: &Value,
-    offset: u32,
-) -> Result<(Vec<PlaylistStamp>, Option<u32>), UnexpectedShape> {
-    let Frame {
-        entries,
-        next_offset,
-        ..
-    } = page_frame(page, offset, LIBRARY_MAX_ROWS)?;
-    let stamps = entries
-        .iter()
-        .filter_map(|e| {
-            let id = e
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|i| is_spotify_id(i))?;
-            Some((id.to_owned(), stamp(e.get("snapshot_id"))))
-        })
-        .collect();
-    Ok((stamps, next_offset))
-}
-
 /// `/me/tracks?limit=1`: the liked total (required) and the newest entry's `added_at`. The same
 /// reading serves `/me/albums?limit=1` (its entries carry `added_at` too).
 pub fn parse_liked_stamp(page: &Value) -> Result<(u32, Option<String>), UnexpectedShape> {
@@ -1285,9 +1260,6 @@ mod tests {
             plain.items,
             s.items.iter().map(|(pl, _)| pl.clone()).collect::<Vec<_>>()
         );
-        // The fingerprint's own stamp for the same entry.
-        let (stamps, _) = parse_playlist_stamps(&p, 0).unwrap();
-        assert_eq!(stamps[0], (A.to_owned(), "snap-a".to_owned()));
 
         let p = page(
             vec![
