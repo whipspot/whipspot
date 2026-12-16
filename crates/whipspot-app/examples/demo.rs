@@ -1474,6 +1474,59 @@ fn check_idle_rest(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The real idle path, unforced: a click on an artist or album link in the idle view opens its
+/// page (the view comes back to browse and the page is drawn). Nothing is saved.
+fn check_idle_link(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+    let handle = player(rt, Setup::new(true))?;
+    let mut shot = Shot::new("idle-link", ThemeId::C, Route::Albums);
+    shot.size = MIN_DUMP_SIZE;
+    let mut script = script_for(&shot, &handle, Force::default())?;
+    script.view.trace_page_boxes(true);
+    script.frames(4)?;
+    script.wait_playing();
+    script.step(vec![Event::PointerMoved {
+        pos: (400.0, 200.0),
+    }])?;
+    script.step(vec![Event::PointerLeft])?;
+    for _ in 0..8 {
+        script.dumper.step(
+            &mut script.view,
+            &handle,
+            Vec::new(),
+            Duration::from_millis(500),
+        )?;
+    }
+    script.settle(false)?;
+    anyhow::ensure!(
+        script.view.mode() == Mode::Idle,
+        "the view did not go idle after the pointer left"
+    );
+    let Some(link) = script.view.link_boxes().first().copied() else {
+        bail!("the idle view drew no artist or album link");
+    };
+    let pos = (link[0] + link[2] / 2.0, link[1] + link[3] / 2.0);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: lune_ui::input::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::default(),
+    };
+    script.step(vec![Event::PointerMoved { pos }])?;
+    script.step(vec![button(true)])?;
+    script.step(vec![button(false)])?;
+    script.frames(6)?;
+    anyhow::ensure!(
+        script.view.mode() == Mode::Browse,
+        "a click on a link in the idle view did not bring the library back"
+    );
+    let window = (shot.size.0 as f32, shot.size.1 as f32);
+    anyhow::ensure!(
+        !script.view.page_boxes(window).0.is_empty(),
+        "a click on a link in the idle view did not open its page"
+    );
+    Ok(())
+}
+
 /// Prints the diagnostics text of the playing demo player, headless (H17): the text the
 /// diagnostics window copies, from one snapshot. Fails when the text is not the report's shape.
 fn print_diagnostics(rt: &tokio::runtime::Runtime) -> anyhow::Result<()> {
@@ -3093,10 +3146,14 @@ fn run() -> anyhow::Result<()> {
                 if "tray-menu-update@1x".contains(&part) {
                     dump_tray_update(&rt, &dir)?;
                 }
+                if "idle-link".contains(&part) {
+                    check_idle_link(&rt)?;
+                }
                 return Ok(());
             }
             check_idle_path(&rt)?;
             check_idle_rest(&rt)?;
+            check_idle_link(&rt)?;
             for shot in shots() {
                 capture(&rt, &shot, &dir.join(format!("{}.png", shot.name)))?;
             }
