@@ -5,6 +5,11 @@ members = ["crates/*"]
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[profile.release]
+# Keep unwinding (no panic = "abort"): the updater, decoders and scanners use catch_unwind.
+lto = "fat"
+codegen-units = 1
+
 [profile.dev]
 # librespot decodes/encodes audio; unoptimised builds stutter.
 opt-level = 1
